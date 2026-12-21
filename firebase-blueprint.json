@@ -1,0 +1,149 @@
+{
+  "entities": {
+    "PortalUser": {
+      "title": "PortalUser",
+      "description": "Team member account and role-based permissions replacing the Google Sheet userbased tab.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "email": { "type": "string", "maxLength": 120 },
+        "sales": { "type": "boolean" },
+        "designer": { "type": "boolean" },
+        "drafting": { "type": "boolean" },
+        "fullAccess": { "type": "boolean" },
+        "draftAdmin": { "type": "boolean" },
+        "canDeleteInquiries": { "type": "boolean" },
+        "disabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "sales", "designer", "drafting", "fullAccess", "draftAdmin", "canDeleteInquiries", "disabled", "createdAt", "updatedAt"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Global dropdown lists, company branding, and sequence counters replacing the Google Sheet Control tab.",
+      "type": "object",
+      "properties": {
+        "companyName": { "type": "string", "maxLength": 100 },
+        "leadSources": { "type": "array" },
+        "nextInquirySno": { "type": "number" },
+        "nextDesignSno": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyName", "leadSources", "nextInquirySno", "nextDesignSno", "updatedAt"]
+    },
+    "Inquiry": {
+      "title": "Inquiry",
+      "description": "Sales inquiry record replacing the Google Sheet MASTER tab.",
+      "type": "object",
+      "properties": {
+        "sNo": { "type": "number" },
+        "clientName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "contactNumber": { "type": "string", "pattern": "^[0-9]{10}$", "minLength": 10, "maxLength": 10 },
+        "email": { "type": "string", "maxLength": 120 },
+        "leadSource": { "type": "string", "maxLength": 100 },
+        "submitter": { "type": "string", "maxLength": 80 },
+        "status": {
+          "type": "string",
+          "enum": ["", "Prospect", "Follow Up 1", "Follow Up 2", "Follow Up 3", "Won", "Lost"]
+        },
+        "boqFinalization": { "type": "string", "enum": ["Yes", "No"] },
+        "boqAttachmentUrl": { "type": "string", "maxLength": 2000 },
+        "boqAttachmentName": { "type": "string", "maxLength": 255 },
+        "piShared": { "type": "string", "enum": ["Yes", "No"] },
+        "piAttachmentUrl": { "type": "string", "maxLength": 2000 },
+        "piAttachmentName": { "type": "string", "maxLength": 255 },
+        "boqSharedDesign": { "type": "string", "maxLength": 80 },
+        "projectCode": { "type": "string", "maxLength": 20 },
+        "pocName": { "type": "string", "maxLength": 160 },
+        "pocNumber": { "type": "string", "maxLength": 10 },
+        "entryDate": { "type": "string", "maxLength": 40 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sNo", "clientName", "contactNumber", "status", "boqFinalization", "piShared", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "DesignItem": {
+      "title": "DesignItem",
+      "description": "Designer & Drafting work tracker item replacing the Google Sheet Desiner tab.",
+      "type": "object",
+      "properties": {
+        "sno": { "type": "number" },
+        "projectCode": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "clientName": { "type": "string", "maxLength": 200 },
+        "dispatchDate": { "type": "string", "maxLength": 20 },
+        "area": { "type": "string", "maxLength": 120 },
+        "item": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "qty": { "type": "number" },
+        "finishes": { "type": "string", "enum": ["Not Selected", "Selected"] },
+        "startDwg": { "type": "string", "enum": ["Not Started", "Start"] },
+        "assignTo": { "type": "string", "maxLength": 80 },
+        "drawingStatus": { "type": "string", "enum": ["Not Started", "In Progress", "Completed"] },
+        "feedback": { "type": "string", "enum": ["", "APPROVED", "R4", "R3", "R2", "R1"] },
+        "checkedBy": { "type": "string", "maxLength": 80 },
+        "startDate": { "type": "string", "maxLength": 20 },
+        "endDate": { "type": "string", "maxLength": 20 },
+        "sentToProduction": { "type": "string", "enum": ["Select", "Sent to Production"] },
+        "remark": { "type": "string", "maxLength": 500 },
+        "designer": { "type": "string", "maxLength": 80 },
+        "feedbackDate": { "type": "string", "maxLength": 40 },
+        "drawingNo": { "type": "string", "maxLength": 40 },
+        "jobCardLink": { "type": "string", "maxLength": 2000 },
+        "comments": { "type": "string", "maxLength": 1000 },
+        "priority": { "type": "string", "enum": ["High", "Medium", "Low"] },
+        "itemDispatchDate": { "type": "string", "maxLength": 20 },
+        "holdStatus": { "type": "string", "enum": ["Active", "On Hold"] },
+        "designerCheck": { "type": "boolean" },
+        "attachmentUrl": { "type": "string", "maxLength": 2000 },
+        "attachmentName": { "type": "string", "maxLength": 255 },
+        "attachmentStage": { "type": "string", "maxLength": 20 },
+        "attachmentHistory": { "type": "array" },
+        "itemImages": { "type": "array" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sno", "projectCode", "clientName", "item", "finishes", "startDwg", "drawingStatus", "sentToProduction", "priority", "holdStatus", "designerCheck", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "FeedbackLog": {
+      "title": "FeedbackLog",
+      "description": "Audit log of drawing feedback changes replacing the Design Feedback Log tab.",
+      "type": "object",
+      "properties": {
+        "itemId": { "type": "string", "maxLength": 128 },
+        "sno": { "type": "number" },
+        "clientName": { "type": "string", "maxLength": 200 },
+        "item": { "type": "string", "maxLength": 200 },
+        "oldFeedback": { "type": "string", "maxLength": 40 },
+        "newFeedback": { "type": "string", "maxLength": 40 },
+        "changedBy": { "type": "string", "maxLength": 80 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["itemId", "sno", "clientName", "item", "oldFeedback", "newFeedback", "changedBy", "createdByUid", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/portalUsers/{userId}": {
+      "schema": { "$ref": "#/entities/PortalUser" },
+      "description": "Portal users and role flags keyed by normalized email slug (for login accounts) or directory ID."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Global control options, lead sources, and sequence counters."
+    },
+    "/inquiries/{inquiryId}": {
+      "schema": { "$ref": "#/entities/Inquiry" },
+      "description": "All Sales inquiries and won project records."
+    },
+    "/designItems/{itemId}": {
+      "schema": { "$ref": "#/entities/DesignItem" },
+      "description": "Designer & Drafting work tracker items."
+    },
+    "/feedbackLogs/{logId}": {
+      "schema": { "$ref": "#/entities/FeedbackLog" },
+      "description": "Immutable audit log of drawing feedback revisions."
+    }
+  }
+}

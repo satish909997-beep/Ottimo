@@ -1,0 +1,365 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ============ GLOBAL PRIMITIVES ============
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.email is string
+        && request.auth.token.email_verified == true;
+    }
+
+    function userEmailKey() {
+      return request.auth.token.email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email.lower() == 'satish909997@gmail.com';
+    }
+
+    function portalUserPath() {
+      return /databases/$(database)/documents/portalUsers/$(userEmailKey());
+    }
+
+    function hasPortalUser() {
+      return isSignedIn() && exists(portalUserPath());
+    }
+
+    function portalUserData() {
+      return get(portalUserPath()).data;
+    }
+
+    function isActiveUser() {
+      return isAdmin() || (hasPortalUser() && portalUserData().disabled == false);
+    }
+
+    function hasFullAccess() {
+      return isAdmin() || (isActiveUser() && portalUserData().fullAccess == true);
+    }
+
+    function isSalesRole() {
+      return hasFullAccess() || (isActiveUser() && portalUserData().sales == true);
+    }
+
+    function isDesignerRole() {
+      return hasFullAccess() || (isActiveUser() && portalUserData().designer == true);
+    }
+
+    function isDraftingRole() {
+      return hasFullAccess() || (isActiveUser() && portalUserData().drafting == true);
+    }
+
+    function isDraftAdmin() {
+      return isAdmin() || (isActiveUser() && portalUserData().draftAdmin == true);
+    }
+
+    function canDeleteInquiryRole() {
+      return isAdmin() || (isActiveUser() && portalUserData().canDeleteInquiries == true);
+    }
+
+    function isOptString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptNumber(data, key) {
+      return !(key in data) || data[key] == null || data[key] is number;
+    }
+
+    function isOptBoundedMapList(data, key, maxLen) {
+      return !(key in data)
+        || (data[key] is list && data[key].size() <= maxLen && (data[key].size() == 0 || data[key][0] is map));
+    }
+
+    function isValidProductionTransition(inc, ex) {
+      return inc.sentToProduction != 'Sent to Production'
+        || ex.sentToProduction == 'Sent to Production'
+        || (
+          inc.drawingStatus == 'Completed'
+          && inc.holdStatus != 'On Hold'
+          && inc.designerCheck == true
+          && 'checkedBy' in inc && inc.checkedBy is string && inc.checkedBy.size() > 0
+        );
+    }
+
+    // ============ VALIDATION BLUEPRINTS ============
+    function isValidPortalUser(data) {
+      return data.keys().hasAll([
+          'name', 'sales', 'designer', 'drafting',
+          'fullAccess', 'draftAdmin', 'canDeleteInquiries', 'disabled',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'email', 'sales', 'designer', 'drafting',
+          'fullAccess', 'draftAdmin', 'canDeleteInquiries', 'disabled',
+          'createdAt', 'updatedAt'
+        ])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && isOptString(data, 'email', 120)
+        && data.sales is bool
+        && data.designer is bool
+        && data.drafting is bool
+        && data.fullAccess is bool
+        && data.draftAdmin is bool
+        && data.canDeleteInquiries is bool
+        && data.disabled is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppSettings(data) {
+      return data.keys().hasAll(['companyName', 'leadSources', 'nextInquirySno', 'nextDesignSno', 'updatedAt'])
+        && data.keys().hasOnly(['companyName', 'leadSources', 'nextInquirySno', 'nextDesignSno', 'updatedAt'])
+        && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 100
+        && data.leadSources is list && data.leadSources.size() <= 60
+        && (data.leadSources.size() == 0 || data.leadSources[0] is string)
+        && data.nextInquirySno is number && data.nextInquirySno >= 0
+        && data.nextDesignSno is number && data.nextDesignSno >= 0
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInquiry(data) {
+      return data.keys().hasAll([
+          'sNo', 'clientName', 'contactNumber', 'status',
+          'boqFinalization', 'piShared', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sNo', 'clientName', 'contactNumber', 'email', 'leadSource', 'submitter',
+          'status', 'boqFinalization', 'boqAttachmentUrl', 'boqAttachmentName',
+          'piShared', 'piAttachmentUrl', 'piAttachmentName', 'boqSharedDesign',
+          'projectCode', 'pocName', 'pocNumber', 'entryDate',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.sNo is number && data.sNo >= 1
+        && data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 200
+        && data.contactNumber is string && data.contactNumber.matches('^[0-9]{10}$')
+        && isOptString(data, 'email', 120)
+        && isOptString(data, 'leadSource', 100)
+        && isOptString(data, 'submitter', 80)
+        && data.status is string && data.status in ['', 'Prospect', 'Follow Up 1', 'Follow Up 2', 'Follow Up 3', 'Won', 'Lost']
+        && data.boqFinalization is string && data.boqFinalization in ['Yes', 'No']
+        && isOptString(data, 'boqAttachmentUrl', 2000)
+        && isOptString(data, 'boqAttachmentName', 255)
+        && data.piShared is string && data.piShared in ['Yes', 'No']
+        && isOptString(data, 'piAttachmentUrl', 2000)
+        && isOptString(data, 'piAttachmentName', 255)
+        && isOptString(data, 'boqSharedDesign', 80)
+        && isOptString(data, 'projectCode', 20)
+        && isOptString(data, 'pocName', 160)
+        && (!('pocNumber' in data) || data.pocNumber == '' || (data.pocNumber is string && data.pocNumber.matches('^[0-9]{10}$')))
+        && isOptString(data, 'entryDate', 40)
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDesignItem(data) {
+      return data.keys().hasAll([
+          'sno', 'projectCode', 'clientName', 'item',
+          'finishes', 'startDwg', 'drawingStatus', 'sentToProduction',
+          'priority', 'holdStatus', 'designerCheck',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sno', 'projectCode', 'clientName', 'dispatchDate', 'area', 'item', 'qty',
+          'finishes', 'startDwg', 'assignTo', 'drawingStatus', 'feedback', 'checkedBy',
+          'startDate', 'endDate', 'sentToProduction', 'remark', 'designer', 'feedbackDate',
+          'drawingNo', 'jobCardLink', 'comments', 'priority', 'itemDispatchDate',
+          'holdStatus', 'designerCheck', 'attachmentUrl', 'attachmentName',
+          'attachmentStage', 'attachmentHistory', 'itemImages',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.sno is number && data.sno >= 1
+        && data.projectCode is string && data.projectCode.size() >= 1 && data.projectCode.size() <= 20
+        && data.clientName is string && data.clientName.size() <= 200
+        && isOptString(data, 'dispatchDate', 20)
+        && isOptString(data, 'area', 120)
+        && data.item is string && data.item.size() >= 1 && data.item.size() <= 200
+        && isOptNumber(data, 'qty')
+        && data.finishes is string && data.finishes in ['Not Selected', 'Selected']
+        && data.startDwg is string && data.startDwg in ['Not Started', 'Start']
+        && isOptString(data, 'assignTo', 80)
+        && data.drawingStatus is string && data.drawingStatus in ['Not Started', 'In Progress', 'Completed']
+        && (!('feedback' in data) || (data.feedback is string && data.feedback in ['', 'APPROVED', 'R4', 'R3', 'R2', 'R1']))
+        && isOptString(data, 'checkedBy', 80)
+        && isOptString(data, 'startDate', 20)
+        && isOptString(data, 'endDate', 20)
+        && data.sentToProduction is string && data.sentToProduction in ['Select', 'Sent to Production']
+        && isOptString(data, 'remark', 500)
+        && isOptString(data, 'designer', 80)
+        && isOptString(data, 'feedbackDate', 40)
+        && isOptString(data, 'drawingNo', 40)
+        && isOptString(data, 'jobCardLink', 2000)
+        && isOptString(data, 'comments', 1000)
+        && data.priority is string && data.priority in ['High', 'Medium', 'Low']
+        && isOptString(data, 'itemDispatchDate', 20)
+        && data.holdStatus is string && data.holdStatus in ['Active', 'On Hold']
+        && data.designerCheck is bool
+        && isOptString(data, 'attachmentUrl', 2000)
+        && isOptString(data, 'attachmentName', 255)
+        && isOptString(data, 'attachmentStage', 20)
+        && isOptBoundedMapList(data, 'attachmentHistory', 20)
+        && isOptBoundedMapList(data, 'itemImages', 5)
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFeedbackLog(data) {
+      return data.keys().hasAll([
+          'itemId', 'sno', 'clientName', 'item',
+          'oldFeedback', 'newFeedback', 'changedBy',
+          'createdByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'itemId', 'sno', 'clientName', 'item',
+          'oldFeedback', 'newFeedback', 'changedBy',
+          'createdByUid', 'createdAt'
+        ])
+        && data.itemId is string && data.itemId.size() >= 1 && data.itemId.size() <= 128
+        && data.sno is number && data.sno >= 1
+        && data.clientName is string && data.clientName.size() <= 200
+        && data.item is string && data.item.size() <= 200
+        && data.oldFeedback is string && data.oldFeedback.size() <= 40
+        && data.newFeedback is string && data.newFeedback.size() <= 40
+        && data.changedBy is string && data.changedBy.size() <= 80
+        && data.createdByUid is string && data.createdByUid == request.auth.uid
+        && data.createdAt is timestamp;
+    }
+
+    // ============ COLLECTIONS ============
+
+    // Portal users directory (Admin manages RBAC; self can read own record; active team members read directory for dropdowns)
+    match /portalUsers/{userId} {
+      allow get: if isValidId(userId) && (isAdmin() || (isSignedIn() && userId == userEmailKey()));
+      allow list: if isActiveUser() && (isAdmin() || isSalesRole() || isDesignerRole() || isDraftingRole());
+      allow create: if isAdmin() && isValidId(userId) && isValidPortalUser(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(userId) && isValidPortalUser(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // App settings (lead sources, company name, atomic sequence counters)
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isActiveUser();
+      allow list: if false;
+      allow create: if isAdmin() && isValidId(settingId) && isValidAppSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId) && isValidAppSettings(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isActiveUser()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['nextInquirySno', 'nextDesignSno', 'updatedAt'])
+            && incoming().nextInquirySno >= existing().nextInquirySno
+            && incoming().nextDesignSno >= existing().nextDesignSno
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Sales Inquiries (replacing MASTER sheet)
+    match /inquiries/{inquiryId} {
+      allow get: if isValidId(inquiryId) && (
+        hasFullAccess() || isSalesRole() || isDesignerRole() || isDraftingRole()
+      );
+      allow list: if hasFullAccess() || isSalesRole() || isDesignerRole() || isDraftingRole();
+      allow create: if isSalesRole() && isValidId(inquiryId) && isValidInquiry(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(inquiryId) && isSalesRole() && isValidInquiry(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          hasFullAccess()
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'clientName', 'contactNumber', 'email', 'leadSource', 'submitter',
+            'status', 'boqFinalization', 'boqAttachmentUrl', 'boqAttachmentName',
+            'piShared', 'piAttachmentUrl', 'piAttachmentName', 'boqSharedDesign',
+            'projectCode', 'pocName', 'pocNumber', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(inquiryId) && canDeleteInquiryRole();
+    }
+
+    // Designer & Drafting work items (replacing Desiner sheet)
+    match /designItems/{itemId} {
+      allow get: if isValidId(itemId) && (hasFullAccess() || isDesignerRole() || isDraftingRole());
+      allow list: if hasFullAccess() || isDesignerRole() || isDraftingRole();
+      allow create: if (hasFullAccess() || isDesignerRole()) && isValidId(itemId) && isValidDesignItem(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(itemId) && isValidDesignItem(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isDraftAdmin()
+            && isValidProductionTransition(incoming(), existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'assignTo', 'startDwg', 'drawingStatus', 'feedback', 'feedbackDate',
+              'checkedBy', 'startDate', 'endDate', 'sentToProduction', 'drawingNo',
+              'jobCardLink', 'remark', 'comments', 'attachmentUrl', 'attachmentName',
+              'attachmentStage', 'attachmentHistory', 'updatedAt'
+            ])
+          )
+          || (
+            isDesignerRole()
+            && (
+              incoming().designerCheck == existing().designerCheck
+              || incoming().designerCheck == false
+              || ('checkedBy' in existing() && existing().checkedBy is string && existing().checkedBy.size() > 0)
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'dispatchDate', 'area', 'item', 'qty', 'finishes', 'priority',
+              'itemDispatchDate', 'holdStatus', 'designerCheck', 'itemImages',
+              'remark', 'comments', 'updatedAt'
+            ])
+          )
+          || (
+            isDraftingRole()
+            && isValidProductionTransition(incoming(), existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'drawingStatus', 'feedback', 'feedbackDate', 'remark', 'comments',
+              'attachmentUrl', 'attachmentName', 'attachmentStage', 'attachmentHistory',
+              'sentToProduction', 'endDate', 'drawingNo', 'jobCardLink', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(itemId) && (isAdmin() || isDesignerRole() || canDeleteInquiryRole());
+    }
+
+    // Immutable audit logs for feedback changes
+    match /feedbackLogs/{logId} {
+      allow get: if isValidId(logId) && (hasFullAccess() || isDraftingRole() || isDesignerRole());
+      allow list: if hasFullAccess() || isDraftingRole() || isDesignerRole();
+      allow create: if (hasFullAccess() || isDraftingRole()) && isValidId(logId) && isValidFeedbackLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

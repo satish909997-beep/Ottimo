@@ -1,0 +1,6 @@
+{
+  "name": "Ottimo Disegni LLP — Inquiry to Production",
+  "description": "Full-stack Inquiry to Production workflow portal for Sales, Designer, Drafting, and User Management with real-time cloud database, role-based access, Excel export, and printable Job Cards.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

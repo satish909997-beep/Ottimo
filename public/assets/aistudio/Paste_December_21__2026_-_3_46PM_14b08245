@@ -1,0 +1,2840 @@
+/*******************************************************
+ * INQUIRY MANAGEMENT SYSTEM - BACKEND (Code.gs)
+ * v5: Project-level dispatch date, Control Col D for
+ *     Project Handler, safe sheet migration
+ *******************************************************/
+
+const SPREADSHEET_ID = '1qFIan3SjeMpm8OFxkvwUc9FqgtTIYH99SU9Kf-jviuU';
+const SHEET_NAME = 'MASTER';
+const CONTROL_SHEET_NAME = 'Control';
+const DRIVE_FOLDER_ID = '1GKGBf7Z6zNvcjle-42uCc-u-tWPxJpnG';
+const DESIGN_WT_SHEET_NAME = 'Desiner';
+const DESIGN_FEEDBACK_LOG_SHEET = 'Design Feedback Log';
+
+// ============ LOGIN / SESSION ============
+const USER_SHEET_NAME = 'userbased';
+const ADMIN_ID = 'admin';
+const ADMIN_PASSWORD = PropertiesService.getScriptProperties().getProperty('ADMIN_PASSWORD') || '';
+const SESSION_TTL_SEC = 21600; // 6 hours (CacheService maximum)
+const DELETE_ALLOWED_USERS = ['advek', 'bhavik']; // these users can delete sales inquiries (super admin can always delete)
+
+// Super admin = the real "admin" login (not a Full Access user). Has no restrictions.
+function isSuperAdmin_(token) {
+  try {
+    const s = getRawSession_(token);
+    return !!s.isAdmin && !s.full;
+  } catch (e) {
+    return false;
+  }
+}
+
+function loginUser(userId, password) {
+  try {
+    const id = String(userId || '').trim();
+    const pw = String(password || '').trim();
+    if (!id || !pw) return { success: false, message: 'User ID and Password are required' };
+    const lgKey = 'lgfail_' + id.toLowerCase();
+    if (Number(CacheService.getScriptCache().get(lgKey) || 0) >= 5) {
+      return { success: false, message: 'Too many wrong attempts. Try again after 10 minutes.' };
+    }
+
+    let name = '';
+    const roles = [];
+
+    if (id.toLowerCase() === ADMIN_ID && pw === ADMIN_PASSWORD) {
+      name = 'Admin';
+      roles.push('admin');
+    } else {
+      const sh = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(USER_SHEET_NAME);
+      if (!sh) return { success: false, message: 'User sheet "' + USER_SHEET_NAME + '" not found' };
+      const lastRow = sh.getLastRow();
+      if (lastRow >= 2) {
+        const data = sh.getRange(2, 1, lastRow - 1, 6).getValues();
+        const groups = [
+          { nameCol: 0, pwCol: 1, role: 'submitter' },
+          { nameCol: 2, pwCol: 3, role: 'assign' },
+          { nameCol: 4, pwCol: 5, role: 'designer' }
+        ];
+        data.forEach(function (r) {
+          groups.forEach(function (g) {
+            const n = String(r[g.nameCol] || '').trim();
+            const p = String(r[g.pwCol] || '').trim();
+            if (n && p && n.toLowerCase() === id.toLowerCase() && p === pw) {
+              name = n;
+              if (roles.indexOf(g.role) === -1) roles.push(g.role);
+            }
+          });
+        });
+      }
+    }
+
+    if (!roles.length) {
+      CacheService.getScriptCache().put(lgKey, String(Number(CacheService.getScriptCache().get(lgKey) || 0) + 1), 600);
+      return { success: false, message: 'Invalid User ID or Password' };
+    }
+    CacheService.getScriptCache().remove(lgKey);
+    if (roles.indexOf('admin') === -1 && isUserDisabled_(name)) {
+      return { success: false, message: 'Your account is disabled. Please contact Admin.' };
+    }
+
+    let isAdmin = roles.indexOf('admin') !== -1;
+    let full = false;
+    if (!isAdmin && isUserFull_(name)) {
+      full = true;
+      isAdmin = true;
+      ['submitter', 'assign', 'designer', 'full'].forEach(function (r) { if (roles.indexOf(r) === -1) roles.push(r); });
+    }
+    const draftAdmin = roles.indexOf('assign') !== -1 && isUserDraftAdmin_(name);
+    const token = Utilities.getUuid();
+    CacheService.getScriptCache().put(
+      'sess_' + token,
+      JSON.stringify({ name: name, roles: roles, isAdmin: isAdmin, full: full, draftAdmin: draftAdmin }),
+      SESSION_TTL_SEC
+    );
+    return { success: true, token: token, name: name, roles: roles, isAdmin: isAdmin, full: full, draftAdmin: draftAdmin };
+  } catch (e) {
+    return { success: false, message: 'Error: ' + e.message };
+  }
+}
+
+function checkSession_OLD(token) {
+  try {
+    const s = getSession_(token);
+    return { success: true, token: token, name: s.name, roles: s.roles, isAdmin: s.isAdmin };
+  } catch (e) {
+    return { success: false };
+  }
+}
+
+function getSession_OLD_(token) {
+  if (!token) throw new Error('SESSION_EXPIRED');
+  const raw = CacheService.getScriptCache().get('sess_' + token);
+  if (!raw) throw new Error('SESSION_EXPIRED');
+  return JSON.parse(raw);
+}
+// ============ SESSION (with Admin "View As") ============
+function getRawSession_(token) {
+  const s = getRawSessionBase_(token);
+  if (!s.isAdmin) {
+    const flag = CacheService.getScriptCache().get('dis_' + String(s.name || '').trim().toLowerCase());
+    if (flag) throw new Error('SESSION_EXPIRED');
+  }
+  return s;
+}
+function getRawSessionBase_(token) {
+  if (!token) throw new Error('SESSION_EXPIRED');
+  const raw = CacheService.getScriptCache().get('sess_' + token);
+  if (!raw) throw new Error('SESSION_EXPIRED');
+  return JSON.parse(raw);
+}
+
+// Effective session: if admin is "viewing as" someone, return that user's session
+// so ALL existing scoping functions automatically show that user's data.
+function getSession_(token) {
+  const s = getRawSession_(token);
+  if (s.isAdmin && !s.full && s.viewAs && s.viewAs.name) {
+    return {
+      name: s.viewAs.name,
+      roles: (s.viewAs.roles && s.viewAs.roles.length) ? s.viewAs.roles : [s.viewAs.role],
+      isAdmin: !!s.viewAs.full, full: !!s.viewAs.full, draftAdmin: !!s.viewAs.draftAdmin, realAdmin: true, viewAs: s.viewAs
+    };
+  }
+  s.realAdmin = !!s.isAdmin && !s.full;
+  return s;
+}
+
+function checkSession(token) {
+  try {
+    const s = getSession_(token);
+    return {
+      success: true, token: token, name: s.name, roles: s.roles,
+      isAdmin: s.isAdmin, full: !!s.full, draftAdmin: !!s.draftAdmin, realAdmin: !!s.realAdmin, viewAs: s.viewAs || null
+    };
+  } catch (e) {
+    return { success: false };
+  }
+}
+
+// Admin only: list of users per role for the "View As" dropdown
+function getViewAsUsers(token) {
+  const s = getRawSession_(token);
+  if (!s.isAdmin) throw new Error('Not allowed');
+  const out = { submitter: [], assign: [], designer: [] };
+  const sh = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(USER_SHEET_NAME);
+  if (!sh) return out;
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return out;
+  const data = sh.getRange(2, 1, lastRow - 1, 6).getValues();
+  const seen = { submitter: {}, assign: {}, designer: {} };
+  const groups = [
+    { nameCol: 0, role: 'submitter' },
+    { nameCol: 2, role: 'assign' },
+    { nameCol: 4, role: 'designer' }
+  ];
+  data.forEach(function (r) {
+    groups.forEach(function (g) {
+      const n = String(r[g.nameCol] || '').trim();
+      if (n && !seen[g.role][n.toLowerCase()]) {
+        seen[g.role][n.toLowerCase()] = true;
+        out[g.role].push(n);
+      }
+    });
+  });
+  return out;
+}
+
+// Admin only: switch view. role/name empty = back to normal admin
+function setViewAs(token, role, name, roles, isFull) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const key = 'sess_' + token;
+    const raw = cache.get(key);
+    if (!raw) throw new Error('SESSION_EXPIRED');
+    const s = JSON.parse(raw);
+    if (!s.isAdmin || s.full) return { success: false, message: 'Only admin can use View As' };
+    if (role && name) s.viewAs = { role: role, name: name, roles: roles || [role], full: !!isFull, draftAdmin: (roles || [role]).indexOf('assign') !== -1 && isUserDraftAdmin_(name) };
+    else delete s.viewAs;
+    cache.put(key, JSON.stringify(s), SESSION_TTL_SEC);
+    return checkSession(token);
+  } catch (e) {
+    return { success: false, message: e.message };
+  }
+}
+function scopeInquiries_(rows, s) {
+  if (s.isAdmin) return rows;
+  const me = String(s.name).trim().toLowerCase();
+  const isSub = s.roles.indexOf('submitter') !== -1;
+  const isDes = s.roles.indexOf('designer') !== -1;
+  return rows.filter(function (r) {
+    return (isSub && String(r.submitter || '').trim().toLowerCase() === me) ||
+           (isDes && String(r.boqSharedDesign || '').trim().toLowerCase() === me);
+  });
+}
+
+function scopeDesignRows_(rows, s) {
+  if (s.isAdmin) return rows;
+  const me = String(s.name).trim().toLowerCase();
+  const isDes = s.roles.indexOf('designer') !== -1;
+  const isAsg = s.roles.indexOf('assign') !== -1;
+  if (isAsg && s.draftAdmin) return rows;
+  return rows.filter(function (r) {
+    return (isDes && String(r.designer || '').trim().toLowerCase() === me) ||
+           (isAsg && String(r.assignTo || '').trim().toLowerCase() === me);
+  });
+}
+
+function getDesignRowsForUser(token) {
+  const s = getSession_(token);
+  return scopeDesignRows_(getDesignWorkTrackerData(), s);
+}
+function buildDesignMaster_(rows) {
+  const projectCodes = [];
+  const projectCodeMap = {};
+  rows.forEach(function (r) {
+    if (r.status === 'Won' && r.projectCode && !projectCodeMap[r.projectCode]) {
+      projectCodes.push(r.projectCode);
+      projectCodeMap[r.projectCode] = {
+        clientName: r.clientName,
+        designer: r.boqSharedDesign || '',
+        boqAttachment: r.boqAttachment || '',
+        piAttachment: r.piAttachment || ''
+      };
+    }
+  });
+  return { projectCodes: projectCodes, projectCodeMap: projectCodeMap };
+}
+
+function getDesignMasterDataForUser_OLD2(token) {
+  const s = getSession_(token);
+  const inquiries = getInquiriesRaw_({});          // MASTER read ONCE
+  const master = buildDesignMaster_(inquiries);
+  if (s.isAdmin) return master;
+  const allowed = {};
+  scopeInquiries_(inquiries, s).forEach(function (r) { if (r.projectCode) allowed[r.projectCode] = true; });
+  scopeDesignRows_(getDesignWorkTrackerData(), s).forEach(function (r) { if (r.projectCode) allowed[r.projectCode] = true; });
+  const codes = master.projectCodes.filter(function (c) { return allowed[c]; });
+  const map = {};
+  codes.forEach(function (c) { map[c] = master.projectCodeMap[c]; });
+  return { projectCodes: codes, projectCodeMap: map };
+}
+function getDesignMasterDataForUser_OLD(token) {
+  const s = getSession_(token);
+  const master = getDesignMasterData();
+  if (s.isAdmin) return master;
+  const allowed = {};
+  scopeInquiries_(getInquiriesRaw_({}), s).forEach(function (r) { if (r.projectCode) allowed[r.projectCode] = true; });
+  scopeDesignRows_(getDesignWorkTrackerData(), s).forEach(function (r) { if (r.projectCode) allowed[r.projectCode] = true; });
+  const codes = master.projectCodes.filter(function (c) { return allowed[c]; });
+  const map = {};
+  codes.forEach(function (c) { map[c] = master.projectCodeMap[c]; });
+  return { projectCodes: codes, projectCodeMap: map };
+}
+
+// Layout (v5): Dispatch Date removed from item — stored separately in col 25 (Comments moved)
+// Actually we keep DISPATCH DATE col but set it ONCE per project row. Items all share same value.
+const DESIGN_WT_HEADERS = [
+  'P.No', 'Project Code', 'Client Name', 'Project Handover Date', 'Area', 'Item', 'Qty',
+  'Finishes', 'Start Dwg', 'Assign To', 'Drawing', 'Drawing Status', 'Feedback',
+  'Checked By', 'Start Date', 'Attachment', 'Attachment History', 'End Date',
+  'Sent to Production', 'Remark', 'Designer', 'Feedback Date', 'Drawing No',
+  'Job Card Link', 'Comments', 'Priority', 'Item Dispatch Date', 'Hold Status', 'Designer Check',
+  'Item Images'
+];
+
+const HEADERS = [
+  'P.No', 'CLIENT NAME', 'CONTACT NUMBER', 'EMAIL', 'lead source', 'Submitter',
+  'Status', 'boq finalization', 'Attachment', 'PI SHARED', 'Attachment',
+  'boq shared with design team', 'Entry Date', 'Last Updated', 'Project CODE',
+  'Point of Contact Name', 'Point of Contact Number'
+];
+
+const STATUS_OPTIONS = ['Prospect', 'Follow Up 1', 'Follow Up 2', 'Follow Up 3', 'Won', 'Lost'];
+const BOQ_FINALIZATION_OPTIONS = ['Yes', 'No'];
+const PI_SHARED_OPTIONS = ['Yes', 'No'];
+const ATTACHMENT_STAGE_OPTIONS = ['Original', 'V1', 'V2', 'V3', 'V4', 'V5'];
+
+function doGet() {
+  return HtmlService.createTemplateFromFile('index')
+    .evaluate()
+    .setTitle('Inquiry Management System')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+function include(filename) {
+  return HtmlService.createHtmlOutputFromFile(filename).getContent();
+}
+
+// ============ SHEET HELPERS ============
+function getSheet_() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  let sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) sheet = ss.insertSheet(SHEET_NAME);
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(HEADERS);
+    sheet.getRange(1, 1, 1, HEADERS.length)
+      .setFontWeight('bold').setBackground('#4285F4').setFontColor('#FFFFFF');
+    sheet.setFrozenRows(1);
+  }
+  const mCache = CacheService.getScriptCache();
+  if (!mCache.get('master_ok')) {
+    ensureMasterColumns_(sheet);
+    mCache.put('master_ok', '1', 21600);
+  }
+  return sheet;
+}
+
+function ensureMasterColumns_(sheet) {
+  const need = HEADERS.length;
+  if (sheet.getMaxColumns() < need) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), need - sheet.getMaxColumns());
+  }
+  const hdr = sheet.getRange(1, 1, 1, need).getValues()[0];
+  for (let i = 15; i < need; i++) {
+    if (String(hdr[i] || '').trim() !== HEADERS[i]) {
+      sheet.getRange(1, i + 1).setValue(HEADERS[i])
+        .setFontWeight('bold').setBackground('#4285F4').setFontColor('#FFFFFF');
+    }
+  }
+}
+
+function setupMasterColumns() {
+  getSheet_();
+  return 'MASTER columns ready (P: Point of Contact Name, Q: Point of Contact Number)';
+}
+
+function normalizePhone_(v) {
+  let d = String(v === undefined || v === null ? '' : v).replace(/\D/g, '');
+  if (d.length === 12 && d.indexOf('91') === 0) d = d.slice(2);
+  else if (d.length === 11 && d.indexOf('0') === 0) d = d.slice(1);
+  return d;
+}
+function isValidPhone_(v) { return /^\d{10}$/.test(normalizePhone_(v)); }
+
+function getSheet_OLD() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  let sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) sheet = ss.insertSheet(SHEET_NAME);
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(HEADERS);
+    sheet.getRange(1, 1, 1, HEADERS.length)
+      .setFontWeight('bold').setBackground('#4285F4').setFontColor('#FFFFFF');
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function getControlSheet_() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  return ss.getSheetByName(CONTROL_SHEET_NAME);
+}
+
+function generateNextSNo_(sheet) {
+  const props = PropertiesService.getScriptProperties();
+  let cur = props.getProperty('MASTER_SNO');
+  if (cur === null || cur === '') {
+    let max = 0;
+    const lastRow = sheet.getLastRow();
+    if (lastRow >= 2) {
+      sheet.getRange(2, 1, lastRow - 1, 1).getValues().forEach(function (r) {
+        const n = Number(r[0]) || 0;
+        if (n > max) max = n;
+      });
+    }
+    cur = String(max);
+  }
+  const next = Number(cur) + 1;
+  props.setProperty('MASTER_SNO', String(next));
+  return next;
+}
+
+function generateNextSNo_OLD_(sheet) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return 1;
+  const lastSNo = sheet.getRange(lastRow, 1).getValue();
+  return (Number(lastSNo) || 0) + 1;
+}
+
+function generateNextProjectCode_(sheet, sNo) {
+  return 'OT' + String(Number(sNo) || 0).padStart(3, '0');
+}
+
+// ONE-TIME: purane P001, P002 codes ko OT001, OT002 me badalta hai (MASTER + Desiner dono sheet)
+function migrateProjectCodesToOT() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  let changed = 0;
+  [{ name: SHEET_NAME, col: 15 }, { name: DESIGN_WT_SHEET_NAME, col: 2 }].forEach(function (t) {
+    const sh = ss.getSheetByName(t.name);
+    if (!sh) return;
+    const lastRow = sh.getLastRow();
+    if (lastRow < 2) return;
+    const rng = sh.getRange(2, t.col, lastRow - 1, 1);
+    const out = rng.getValues().map(function (r) {
+      const v = String(r[0] || '').trim();
+      const m = v.match(/^P(\d+)$/i);
+      if (m) { changed++; return ['OT' + m[1]]; }
+      return [r[0]];
+    });
+    rng.setValues(out);
+  });
+  return 'Done. Codes changed: ' + changed;
+}
+
+// ============ DROPDOWN DATA ============
+function getDropdownOptions() {
+  return {
+    statuses: STATUS_OPTIONS,
+    boqFinalizationOptions: BOQ_FINALIZATION_OPTIONS,
+    piSharedOptions: PI_SHARED_OPTIONS,
+    attachmentStageOptions: ATTACHMENT_STAGE_OPTIONS
+  };
+}
+
+function getControlOptions() {
+  const cache = CacheService.getScriptCache();
+  const hit = cache.get('ctrl_opts');
+  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
+  const res = getControlOptionsRaw_();
+  try { cache.put('ctrl_opts', JSON.stringify(res), 300); } catch (e) {}
+  return res;
+}
+
+function getControlOptionsRaw_() {
+  const sheet = getControlSheet_();
+  const empty = { leadSources: [], submitters: [], checkBy: [], designTeam: [], projectHandlers: [], designers: [] };
+  if (!sheet) return empty;
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return empty;
+  const data = sheet.getRange(2, 1, lastRow - 1, 5).getValues();
+  const leadSources = [], submitters = [], checkBy = [], designTeam = [], designers = [];
+  data.forEach(function (r) {
+    if (r[0] && String(r[0]).trim() !== '') leadSources.push(String(r[0]).trim());
+    if (r[1] && String(r[1]).trim() !== '') submitters.push(String(r[1]).trim());
+    if (r[2] && String(r[2]).trim() !== '') checkBy.push(String(r[2]).trim());
+    if (r[3] && String(r[3]).trim() !== '') designTeam.push(String(r[3]).trim());     // Col D — Assign To (Project Handlers)
+    if (r[4] && String(r[4]).trim() !== '') designers.push(String(r[4]).trim());      // Col E — Desiner
+  });
+  return {
+    leadSources: leadSources,
+    submitters: submitters,
+    checkBy: getDraftAdminNames_(),
+    designTeam: designTeam,          // Col D
+    projectHandlers: designTeam,     // alias
+    designers: designers             // Col E
+  };
+}
+
+// Names marked as "Drafting Admin" in the userbased sheet (column I)
+function getDraftAdminNames_() {
+  const sh = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(USER_SHEET_NAME);
+  if (!sh || sh.getMaxColumns() < 9) return [];
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return [];
+  const out = [];
+  sh.getRange(2, 9, lastRow - 1, 1).getValues().forEach(function (r) {
+    const n = String(r[0] || '').trim();
+    if (n && out.indexOf(n) === -1) out.push(n);
+  });
+  return out;
+}
+
+// Submitter is always captured from the logged-in account
+function resolveSubmitter_(data) {
+  const s = getSession_(data._t);
+  const me = String(s.name || '').trim();
+  const isSubmitter = s.roles.indexOf('submitter') !== -1;
+  if (!s.isAdmin && isSubmitter) return me;          // sales user: always own name
+  const chosen = String(data.submitter || '').trim();
+  if (chosen) return chosen;                         // admin / full access: chosen value
+  return (me && me.toLowerCase() !== 'admin') ? me : '';
+}
+
+// ============ CREATE ============
+function addInquiry(data) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+    return addInquiryCore_(data);
+  } catch (e) {
+    return { success: false, message: 'Error: ' + e.message };
+  } finally {
+    try { lock.releaseLock(); } catch (x) {}
+  }
+}
+
+function addInquiryCore_(data) {
+  try {
+    const clientName = String(data.clientName || '').trim();
+    if (!clientName) return { success: false, message: 'Client Name is required' };
+    if (!isValidPhone_(data.contactNumber)) {
+      return { success: false, message: 'Contact Number is required and must be exactly 10 digits' };
+    }
+    const pocName = String(data.pocName || '').trim();
+    if (isSalesLimited_(getSession_(data._t))) {
+      return { success: false, message: 'You have view-only access to Sales' };
+    }
+    data.submitter = resolveSubmitter_(data);
+    const pocNumberRaw = String(data.pocNumber || '').trim();
+    if (pocNumberRaw && !isValidPhone_(pocNumberRaw)) {
+      return { success: false, message: 'Point of Contact number must be exactly 10 digits' };
+    }
+    const sheet = getSheet_();
+    const sNo = generateNextSNo_(sheet);
+    const now = new Date();
+    const row = [
+      sNo, clientName, normalizePhone_(data.contactNumber), data.email || '',
+      data.leadSource || '', data.submitter || '',
+      '', '', '', '', '', '', now, now, '',
+      pocName, pocNumberRaw ? normalizePhone_(pocNumberRaw) : ''
+    ];
+    sheet.appendRow(row);
+    invalidateMasterCache_();
+    return { success: true, message: 'Inquiry saved successfully', sNo: sNo };
+  } catch (e) {
+    return { success: false, message: 'Error: ' + e.message };
+  }
+}
+
+function addInquiry_OLD(data) {
+  try {
+    if (!data.clientName || !data.contactNumber) {
+      return { success: false, message: 'Client Name and Contact Number are required' };
+    }
+    const sheet = getSheet_();
+    const sNo = generateNextSNo_(sheet);
+    const now = new Date();
+    const row = [
+      sNo, data.clientName, data.contactNumber, data.email || '',
+      data.leadSource || '', data.submitter || '',
+      '', '', '', '', '', '', now, now, ''
+    ];
+    sheet.appendRow(row);
+    return { success: true, message: 'Inquiry saved successfully', sNo: sNo };
+  } catch (e) {
+    return { success: false, message: 'Error: ' + e.message };
+  }
+}
+
+// ============ READ ============
+// Public entry point: needs a valid session token in filters._t
+function getInquiries(filters) {
+  filters = filters || {};
+  const session = getSession_(filters._t);
+  if (filters._fresh) invalidateMasterCache_();
+  const all = getInquiriesRaw_(filters);
+  return isSalesLimited_(session) ? limitedSalesRows_(all, session) : scopeInquiries_(all, session);
+}
+
+function getMasterRowsAll_() {
+  const cache = CacheService.getScriptCache();
+  const v = masterVer_();
+  const prefix = 'mst_' + v + '_';
+  const hit = cacheGetBig_(prefix);
+  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
+
+  const sheet = getSheet_();
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+  const data = sheet.getRange(2, 1, lastRow - 1, HEADERS.length).getValues();
+  const rows = data.map(function (r, i) {
+    return {
+      rowIndex: i + 2,
+      sNo: r[0], clientName: r[1], contactNumber: r[2], email: r[3],
+      leadSource: r[4], submitter: r[5], status: r[6],
+      boqFinalization: r[8] ? 'Yes' : 'No', boqAttachment: r[8], piShared: r[10] ? 'Yes' : 'No',
+      piAttachment: r[10], boqSharedDesign: r[11],
+      entryDate: r[12] instanceof Date ? r[12].toISOString() : r[12],
+      lastUpdated: r[13] instanceof Date ? r[13].toISOString() : r[13],
+      projectCode: r[14],
+      pocName: r[15], pocNumber: r[16]
+    };
+  });
+  if (cache.get('mst_v') === v) {
+    try {
+      const js = JSON.stringify(rows);
+      if (js.length <= 900000) cachePutBig_(prefix, js, 600);
+    } catch (e) {}
+  }
+  return rows;
+}
+
+function getInquiriesRaw_(filters) {
+  filters = filters || {};
+  let results = getMasterRowsAll_();
+
+  if (filters.status) results = results.filter(function (x) { return x.status === filters.status; });
+  if (filters.submitter) results = results.filter(function (x) { return x.submitter === filters.submitter; });
+  if (filters.leadSource) results = results.filter(function (x) { return x.leadSource === filters.leadSource; });
+  if (filters.month) {
+    results = results.filter(function (x) {
+      if (!x.entryDate) return false;
+      const d = new Date(x.entryDate);
+      const ym = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+      return ym === filters.month;
+    });
+  }
+  if (filters.search) {
+    const s = filters.search.toLowerCase();
+    results = results.filter(function (x) {
+      return (String(x.clientName || '')).toLowerCase().indexOf(s) !== -1 ||
+        (String(x.contactNumber || '')).toLowerCase().indexOf(s) !== -1 ||
+        (String(x.email || '')).toLowerCase().indexOf(s) !== -1 ||
+        (String(x.projectCode || '')).toLowerCase().indexOf(s) !== -1 ||
+        (String(x.pocName || '')).toLowerCase().indexOf(s) !== -1 ||
+        (String(x.pocNumber || '')).toLowerCase().indexOf(s) !== -1;
+    });
+  }
+
+  results.sort(function (a, b) { return b.sNo - a.sNo; });
+  return results;
+}
+
+function getAvailableMonths() {
+  const rows = getMasterRowsAll_();
+  const monthsSet = {};
+  rows.forEach(function (r) {
+    if (!r.entryDate) return;
+    const dt = new Date(r.entryDate);
+    if (isNaN(dt.getTime())) return;
+    const ym = dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0');
+    monthsSet[ym] = true;
+  });
+  return Object.keys(monthsSet).sort().reverse();
+}
+
+// ============ UPDATE ============
+function updateInquiry(rowIndex, data) {
+  const lock = LockService.getScriptLock();
+  try {
+    if (isSalesLimited_(getSession_(data && data._t))) {
+      return { success: false, message: 'You have view-only access to Sales' };
+    }
+    lock.waitLock(20000);
+    if (data && data._sno !== undefined && data._sno !== null && data._sno !== '') {
+      if (String(getSheet_().getRange(rowIndex, 1).getValue()) !== String(data._sno)) {
+        return { success: false, message: 'This inquiry changed (someone added/deleted data). Please click Refresh and try again.' };
+      }
+    }
+    return updateInquiryCore_(rowIndex, data);
+  } catch (e) {
+    return { success: false, message: 'Error: ' + e.message };
+  } finally {
+    try { lock.releaseLock(); } catch (x) {}
+  }
+}
+
+function updateInquiryCore_(rowIndex, data) {
+  try {
+    if (data.clientName !== undefined && !String(data.clientName).trim()) {
+      return { success: false, message: 'Client Name cannot be empty' };
+    }
+    if (data.contactNumber !== undefined && !isValidPhone_(data.contactNumber)) {
+      return { success: false, message: 'Contact Number is required and must be exactly 10 digits' };
+    }
+    if (data.pocNumber !== undefined && String(data.pocNumber).trim() && !isValidPhone_(data.pocNumber)) {
+      return { success: false, message: 'Point of Contact number must be exactly 10 digits' };
+    }
+
+    const sheet = getSheet_();
+    const now = new Date();
+    const range = sheet.getRange(rowIndex, 1, 1, HEADERS.length);
+    const row = range.getValues()[0];
+    if (data.clientName !== undefined) row[1] = String(data.clientName).trim();
+    if (data.contactNumber !== undefined) row[2] = normalizePhone_(data.contactNumber);
+    if (data.email !== undefined) row[3] = data.email;
+    if (data.leadSource !== undefined) row[4] = data.leadSource;
+    if (data.submitter !== undefined) row[5] = data.submitter;
+    if (data.status !== undefined) row[6] = data.status;
+    if (data.boqFinalization !== undefined) row[7] = data.boqFinalization;
+    if (data.piShared !== undefined) row[9] = data.piShared;
+    if (data.boqAttachment !== undefined) { row[8] = data.boqAttachment; row[7] = data.boqAttachment ? 'Yes' : 'No'; }
+    if (data.piAttachment !== undefined) { row[10] = data.piAttachment; row[9] = data.piAttachment ? 'Yes' : 'No'; }
+    if (data.boqSharedDesign !== undefined) row[11] = data.boqSharedDesign;
+    if (data.pocName !== undefined) row[15] = String(data.pocName).trim();
+    if (data.pocNumber !== undefined) row[16] = String(data.pocNumber).trim() ? normalizePhone_(data.pocNumber) : '';
+    if (row[6] === 'Won' && !row[14]) row[14] = generateNextProjectCode_(sheet, row[0]);
+    row[13] = now;
+    range.setValues([row]);
+    invalidateMasterCache_();
+    return { success: true, message: 'Updated successfully' };
+  } catch (e) {
+    return { success: false, message: 'Error: ' + e.message };
+  }
+}
+
+function updateInquiry_OLD(rowIndex, data) {
+  try {
+    const sheet = getSheet_();
+    const now = new Date();
+    if (data.clientName !== undefined) sheet.getRange(rowIndex, 2).setValue(data.clientName);
+    if (data.contactNumber !== undefined) sheet.getRange(rowIndex, 3).setValue(data.contactNumber);
+    if (data.email !== undefined) sheet.getRange(rowIndex, 4).setValue(data.email);
+    if (data.leadSource !== undefined) sheet.getRange(rowIndex, 5).setValue(data.leadSource);
+    if (data.submitter !== undefined) sheet.getRange(rowIndex, 6).setValue(data.submitter);
+    if (data.status !== undefined) sheet.getRange(rowIndex, 7).setValue(data.status);
+    if (data.boqFinalization !== undefined) sheet.getRange(rowIndex, 8).setValue(data.boqFinalization);
+    if (data.boqAttachment !== undefined) sheet.getRange(rowIndex, 9).setValue(data.boqAttachment);
+    if (data.piShared !== undefined) sheet.getRange(rowIndex, 10).setValue(data.piShared);
+    if (data.piAttachment !== undefined) sheet.getRange(rowIndex, 11).setValue(data.piAttachment);
+    if (data.boqSharedDesign !== undefined) sheet.getRange(rowIndex, 12).setValue(data.boqSharedDesign);
+
+    const currentStatus = data.status !== undefined ? data.status : sheet.getRange(rowIndex, 7).getValue();
+    if (currentStatus === 'Won') {
+      const existingCode = sheet.getRange(rowIndex, 15).getValue();
+      if (!existingCode) {
+        const sNo = sheet.getRange(rowIndex, 1).getValue();
+        sheet.getRange(rowIndex, 15).setValue(generateNextProjectCode_(sheet, sNo));
+      }
+    }
+    sheet.getRange(rowIndex, 14).setValue(now);
+    return { success: true, message: 'Updated successfully' };
+  } catch (e) {
+    return { success: false, message: 'Error: ' + e.message };
+  }
+}
+
+function deleteInquiry(rowIndex, token, sno) {
+  try {
+    const sess = getSession_(token);
+    if (!isSuperAdmin_(token) && DELETE_ALLOWED_USERS.indexOf(String(sess.name || '').trim().toLowerCase()) === -1) {
+      return { success: false, message: 'Only Advek and Bhavik can delete inquiries' };
+    }
+  } catch (e) {
+    return { success: false, message: 'Error: ' + e.message };
+  }
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+    const sheet = getSheet_();
+    const projectCode = String(sheet.getRange(rowIndex, 15).getValue() || '').trim();
+    if (sno !== undefined && sno !== null && sno !== '' && String(sheet.getRange(rowIndex, 1).getValue()) !== String(sno)) {
+      return { success: false, message: 'This inquiry changed (someone added/deleted data). Please click Refresh and try again.' };
+    }
+
+    // 1) Sales (MASTER) se inquiry delete
+    sheet.deleteRow(rowIndex);
+    invalidateMasterCache_();
+
+    // 2) Designer + Drafting ke saare items (Desiner sheet) bhi delete
+    let removed = 0;
+    if (projectCode) {
+      const dsh = getDesignWTSheet_();
+      const lastRow = dsh.getLastRow();
+      if (lastRow >= 2) {
+        const codes = dsh.getRange(2, 2, lastRow - 1, 1).getValues();
+        const toDelete = [];
+        codes.forEach(function (r, i) {
+          if (String(r[0] || '').trim() === projectCode) toDelete.push(i + 2);
+        });
+        removed = deleteRowsGrouped_(dsh, toDelete);
+        bumpDesignVer_();
+      }
+    }
+    return {
+      success: true,
+      message: removed
+        ? ('Deleted successfully (' + removed + ' design item(s) also deleted)')
+        : 'Deleted successfully'
+    };
+  } catch (e) {
+    return { success: false, message: 'Error: ' + e.message };
+  } finally {
+    try { lock.releaseLock(); } catch (x) {}
+  }
+}
+
+// ============ FILE UPLOAD ============
+function uploadAttachment(base64Data, fileName, mimeType, sNo) {
+  try {
+    const folder = DriveApp.getFolderById(DRIVE_FOLDER_ID);
+    const decoded = Utilities.base64Decode(base64Data.split(',').pop());
+    const blob = Utilities.newBlob(decoded, mimeType, sNo + '_' + fileName);
+    const file = folder.createFile(blob);
+    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    return { success: true, url: file.getUrl(), fileId: file.getId(), fileName: fileName };
+  } catch (e) {
+    return { success: false, message: 'Error: ' + e.message };
+  }
+}
+
+// ============ REPORTS ============
+function getReportSummary(filters) {
+  return buildReportSummary_(getInquiries(filters));
+}
+function buildReportSummary_(rows) {
+  const summary = {
+    total: rows.length, won: 0, lost: 0, inProgress: 0,
+    byStatus: {}, bySubmitter: {}, byLeadSource: {},
+    wonStage: { boqFinalized: 0, piShared: 0, boqSharedDesign: 0 }
+  };
+  rows.forEach(function (r) {
+    if (r.status === 'Won') summary.won++;
+    else if (r.status === 'Lost') summary.lost++;
+    else summary.inProgress++;
+
+    const statusKey = r.status || '(Not set)';
+    summary.byStatus[statusKey] = (summary.byStatus[statusKey] || 0) + 1;
+    summary.bySubmitter[r.submitter || '(blank)'] = (summary.bySubmitter[r.submitter || '(blank)'] || 0) + 1;
+    summary.byLeadSource[r.leadSource || '(blank)'] = (summary.byLeadSource[r.leadSource || '(blank)'] || 0) + 1;
+
+    if (r.status === 'Won') {
+      if (r.boqFinalization === 'Yes') summary.wonStage.boqFinalized++;
+      if (r.piShared === 'Yes') summary.wonStage.piShared++;
+      if (r.boqSharedDesign) summary.wonStage.boqSharedDesign++;
+    }
+  });
+  summary.conversionRate = summary.total > 0 ? ((summary.won / summary.total) * 100).toFixed(1) : '0.0';
+  return summary;
+}
+
+// ============ USER MANAGEMENT (ADMIN ONLY) ============
+const USER_ROLE_GROUPS = [
+  { nameCol: 0, pwCol: 1, role: 'submitter', ctrlCol: 2 },
+  { nameCol: 2, pwCol: 3, role: 'assign',    ctrlCol: 4 },
+  { nameCol: 4, pwCol: 5, role: 'designer',  ctrlCol: 5 }
+];
+const USER_VALID_ROLES = ['submitter', 'assign', 'designer'];
+
+function requireAdmin_(token) {
+  const s = getRawSession_(token);
+  if (!s.isAdmin || s.full) throw new Error('Only Admin can manage users');
+  return s;
+}
+
+function cleanRoles_(roles) {
+  const out = [];
+  (roles || []).forEach(function (r) {
+    if (USER_VALID_ROLES.indexOf(r) !== -1 && out.indexOf(r) === -1) out.push(r);
+  });
+  return out;
+}
+
+function getUserSheet_() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  let sh = ss.getSheetByName(USER_SHEET_NAME);
+  if (!sh) {
+    sh = ss.insertSheet(USER_SHEET_NAME);
+    sh.getRange(1, 1, 1, 9).setValues([['Submitter', 'Password', 'Assign To', 'Password', 'Designer', 'Password', 'Disabled', 'Full Access', 'Drafting Admin']])
+      .setFontWeight('bold').setBackground('#4285F4').setFontColor('#FFFFFF');
+    sh.setFrozenRows(1);
+  }
+  if (sh.getMaxColumns() < 9) sh.insertColumnsAfter(sh.getMaxColumns(), 9 - sh.getMaxColumns());
+  if (!String(sh.getRange(1, 7).getValue() || '').trim()) sh.getRange(1, 7).setValue('Disabled').setFontWeight('bold');
+  if (!String(sh.getRange(1, 8).getValue() || '').trim()) sh.getRange(1, 8).setValue('Full Access').setFontWeight('bold');
+  if (!String(sh.getRange(1, 9).getValue() || '').trim()) sh.getRange(1, 9).setValue('Drafting Admin').setFontWeight('bold');
+  return sh;
+}
+
+function isUserFull_(name) {
+  const sh = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(USER_SHEET_NAME);
+  if (!sh || sh.getMaxColumns() < 8) return false;
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return false;
+  const vals = sh.getRange(2, 8, lastRow - 1, 1).getValues();
+  const me = String(name || '').trim().toLowerCase();
+  return vals.some(function (r) { return String(r[0] || '').trim().toLowerCase() === me; });
+}
+
+function isUserDraftAdmin_(name) {
+  const sh = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(USER_SHEET_NAME);
+  if (!sh || sh.getMaxColumns() < 9) return false;
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return false;
+  const vals = sh.getRange(2, 9, lastRow - 1, 1).getValues();
+  const me = String(name || '').trim().toLowerCase();
+  return vals.some(function (r) { return String(r[0] || '').trim().toLowerCase() === me; });
+}
+
+function isUserDisabled_(name) {
+  const sh = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(USER_SHEET_NAME);
+  if (!sh || sh.getMaxColumns() < 7) return false;
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return false;
+  const vals = sh.getRange(2, 7, lastRow - 1, 1).getValues();
+  const me = String(name || '').trim().toLowerCase();
+  return vals.some(function (r) { return String(r[0] || '').trim().toLowerCase() === me; });
+}
+
+function readUsersModel_(sh) {
+  const model = { users: {}, order: [] };
+  const disabled = {}, fulls = {}, dadmins = {};
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return model;
+  const data = sh.getRange(2, 1, lastRow - 1, 9).getValues();
+  data.forEach(function (r) {
+    USER_ROLE_GROUPS.forEach(function (g) {
+      const n = String(r[g.nameCol] || '').trim();
+      const p = String(r[g.pwCol] || '').trim();
+      if (!n) return;
+      const k = n.toLowerCase();
+      if (!model.users[k]) { model.users[k] = { name: n, roles: {}, disabled: false }; model.order.push(k); }
+      model.users[k].roles[g.role] = p;
+    });
+    const d = String(r[6] || '').trim().toLowerCase();
+    if (d) disabled[d] = true;
+    const fl = String(r[7] || '').trim().toLowerCase();
+    if (fl) fulls[fl] = true;
+    const da = String(r[8] || '').trim().toLowerCase();
+    if (da) dadmins[da] = true;
+  });
+  Object.keys(disabled).forEach(function (k) { if (model.users[k]) model.users[k].disabled = true; });
+  Object.keys(fulls).forEach(function (k) { if (model.users[k]) model.users[k].full = true; });
+  Object.keys(dadmins).forEach(function (k) { if (model.users[k]) model.users[k].draftAdmin = true; });
+  return model;
+}
+
+function writeUsersModel_(sh, model) {
+  const cols = [[], [], [], [], [], [], [], [], []];
+  model.order.forEach(function (k) {
+    const u = model.users[k];
+    if (!u) return;
+    USER_ROLE_GROUPS.forEach(function (g) {
+      if (u.roles[g.role] !== undefined) { cols[g.nameCol].push(u.name); cols[g.pwCol].push(u.roles[g.role]); }
+    });
+    if (u.disabled) cols[6].push(u.name);
+    if (u.full) cols[7].push(u.name);
+    if (u.draftAdmin) cols[8].push(u.name);
+  });
+  const maxLen = Math.max.apply(null, cols.map(function (c) { return c.length; }));
+  const lastRow = sh.getLastRow();
+  if (lastRow >= 2) sh.getRange(2, 1, lastRow - 1, 9).clearContent();
+  if (!maxLen) return;
+  const out = [];
+  for (let i = 0; i < maxLen; i++) {
+    out.push(cols.map(function (c) { return c[i] !== undefined ? c[i] : ''; }));
+  }
+  const rng = sh.getRange(2, 1, maxLen, 9);
+  rng.setNumberFormat('@');
+  rng.setValues(out);
+}
+
+function usersList_(model) {
+  return model.order.filter(function (k) { return model.users[k]; }).map(function (k) {
+    const u = model.users[k];
+    const roles = Object.keys(u.roles);
+    let pw = '';
+    roles.forEach(function (r) { if (!pw) pw = u.roles[r]; });
+    return { name: u.name, password: pw, roles: roles, disabled: !!u.disabled, full: !!u.full, draftAdmin: !!u.draftAdmin };
+  });
+}
+
+// Adds the name to the Control sheet dropdown column (so it appears in Submitter / Assign To / Designer lists)
+function addNameToControl_(role, name) {
+  try {
+    const g = USER_ROLE_GROUPS.filter(function (x) { return x.role === role; })[0];
+    if (!g) return;
+    const sh = getControlSheet_();
+    if (!sh) return;
+    const col = g.ctrlCol;
+    const lastRow = Math.max(sh.getLastRow(), 1);
+    const vals = sh.getRange(1, col, lastRow, 1).getValues();
+    const me = String(name).toLowerCase();
+    let lastFilled = 1;
+    for (let i = 1; i < vals.length; i++) {
+      const v = String(vals[i][0] || '').trim();
+      if (v) { lastFilled = i + 1; if (v.toLowerCase() === me) return; }
+    }
+    sh.getRange(lastFilled + 1, col).setValue(name);
+  } catch (e) { /* ignore */ }
+}
+
+function userOp_(token, fn) {
+  requireAdmin_(token);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = getUserSheet_();
+    const model = readUsersModel_(sh);
+    const res = fn(model);
+    if (res && res.success === false) return res;
+    writeUsersModel_(sh, model);
+    CacheService.getScriptCache().remove('ctrl_opts');
+    return { success: true, message: (res && res.message) || 'Done', users: usersList_(model) };
+  } catch (e) {
+    return { success: false, message: 'Error: ' + e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getUsersAdmin(token) {
+  requireAdmin_(token);
+  const sh = getUserSheet_();
+  return { success: true, users: usersList_(readUsersModel_(sh)) };
+}
+
+function createUserAdmin(token, name, password, roles) {
+  return userOp_(token, function (model) {
+    name = String(name || '').trim();
+    password = String(password || '').trim();
+    roles = cleanRoles_(roles);
+    if (!name) return { success: false, message: 'User ID is required' };
+    if (name.toLowerCase() === ADMIN_ID) return { success: false, message: '"admin" is a reserved User ID' };
+    if (password.length < 4) return { success: false, message: 'Password must be at least 4 characters' };
+    if (!roles.length) return { success: false, message: 'Select at least one access' };
+    const k = name.toLowerCase();
+    if (model.users[k]) return { success: false, message: 'This User ID already exists' };
+    model.users[k] = { name: name, roles: {}, disabled: false };
+    roles.forEach(function (r) { model.users[k].roles[r] = password; addNameToControl_(r, name); });
+    model.order.push(k);
+    CacheService.getScriptCache().remove('dis_' + k);
+    return { message: 'User created' };
+  });
+}
+
+function setUserAccessAdmin(token, name, roles) {
+  return userOp_(token, function (model) {
+    const k = String(name || '').trim().toLowerCase();
+    const u = model.users[k];
+    if (!u) return { success: false, message: 'User not found' };
+    roles = cleanRoles_(roles);
+    if (!roles.length) return { success: false, message: 'At least one access is required (or delete the user)' };
+    let pw = '';
+    Object.keys(u.roles).forEach(function (r) { if (!pw) pw = u.roles[r]; });
+    USER_VALID_ROLES.forEach(function (r) {
+      if (roles.indexOf(r) !== -1) {
+        if (u.roles[r] === undefined) { u.roles[r] = pw; addNameToControl_(r, u.name); }
+      } else {
+        delete u.roles[r];
+      }
+    });
+    if (u.roles['assign'] === undefined) u.draftAdmin = false;
+    return { message: 'Access updated' };
+  });
+}
+
+function resetUserPasswordAdmin(token, name, newPassword) {
+  return userOp_(token, function (model) {
+    const k = String(name || '').trim().toLowerCase();
+    const u = model.users[k];
+    if (!u) return { success: false, message: 'User not found' };
+    const pw = String(newPassword || '').trim();
+    if (pw.length < 4) return { success: false, message: 'Password must be at least 4 characters' };
+    Object.keys(u.roles).forEach(function (r) { u.roles[r] = pw; });
+    return { message: 'Password reset for ' + u.name };
+  });
+}
+
+function toggleUserDisabledAdmin(token, name, disabled) {
+  return userOp_(token, function (model) {
+    const k = String(name || '').trim().toLowerCase();
+    const u = model.users[k];
+    if (!u) return { success: false, message: 'User not found' };
+    u.disabled = !!disabled;
+    const cache = CacheService.getScriptCache();
+    if (u.disabled) cache.put('dis_' + k, 'Y', SESSION_TTL_SEC); else cache.remove('dis_' + k);
+    return { message: u.disabled ? 'User disabled' : 'User enabled' };
+  });
+}
+
+function setUserFullAdmin(token, name, full) {
+  return userOp_(token, function (model) {
+    const k = String(name || '').trim().toLowerCase();
+    const u = model.users[k];
+    if (!u) return { success: false, message: 'User not found' };
+    u.full = !!full;
+    return { message: u.full ? 'Full access given' : 'Full access removed' };
+  });
+}
+
+function setUserDraftAdminAdmin(token, name, on) {
+  return userOp_(token, function (model) {
+    const k = String(name || '').trim().toLowerCase();
+    const u = model.users[k];
+    if (!u) return { success: false, message: 'User not found' };
+    if (on && u.roles['assign'] === undefined) return { success: false, message: 'Give Drafting (Assign To) access first' };
+    u.draftAdmin = !!on;
+    return { message: u.draftAdmin ? 'Drafting Admin given' : 'Drafting Admin removed' };
+  });
+}
+
+function deleteUserAdmin(token, name) {
+  return userOp_(token, function (model) {
+    const k = String(name || '').trim().toLowerCase();
+    if (!model.users[k]) return { success: false, message: 'User not found' };
+    delete model.users[k];
+    model.order = model.order.filter(function (x) { return x !== k; });
+    CacheService.getScriptCache().put('dis_' + k, 'Y', SESSION_TTL_SEC);
+    return { message: 'User deleted' };
+  });
+}
+
+// ============ DESIGN TEAM ============
+function setupDesignerSheet() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  let sheet = ss.getSheetByName(DESIGN_WT_SHEET_NAME);
+  if (!sheet) sheet = ss.insertSheet(DESIGN_WT_SHEET_NAME);
+  sheet.clear();
+  sheet.appendRow(DESIGN_WT_HEADERS);
+  sheet.getRange(1, 1, 1, DESIGN_WT_HEADERS.length)
+    .setFontWeight('bold').setBackground('#4285F4').setFontColor('#FFFFFF');
+  sheet.setFrozenRows(1);
+  sheet.setFrozenColumns(4);
+  getDesignFeedbackLogSheet_();
+  return 'Desiner sheet rebuilt.';
+}
+
+function getDesignWTSheet_() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  let sheet = ss.getSheetByName(DESIGN_WT_SHEET_NAME);
+  const isNew = !sheet;
+  if (isNew) sheet = ss.insertSheet(DESIGN_WT_SHEET_NAME);
+
+  const needCols = DESIGN_WT_HEADERS.length;
+  const dwtCache = CacheService.getScriptCache();
+  if (!isNew && dwtCache.get('dwt_ok_v2')) return sheet;
+  if (sheet.getMaxColumns() < needCols) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), needCols - sheet.getMaxColumns());
+  }
+
+  if (isNew) {
+    sheet.getRange(1, 1, 1, needCols).setValues([DESIGN_WT_HEADERS])
+      .setFontWeight('bold').setBackground('#4285F4').setFontColor('#FFFFFF');
+    sheet.setFrozenRows(1);
+    return sheet;
+  }
+
+  let cur = sheet.getRange(1, 1, 1, needCols).getValues()[0];
+  const h4 = String(cur[3] || '').trim();
+  if (h4 !== 'Dispatch Date' && h4 !== 'Project Handover Date') {
+    sheet.insertColumnBefore(4);
+    cur = sheet.getRange(1, 1, 1, needCols).getValues()[0];
+  }
+
+  [3, 24, 25, 26, 27, 28, 29].forEach(function (i) {
+    if (String(cur[i] || '').trim() !== DESIGN_WT_HEADERS[i]) {
+      sheet.getRange(1, i + 1).setValue(DESIGN_WT_HEADERS[i])
+        .setFontWeight('bold').setBackground('#4285F4').setFontColor('#FFFFFF');
+    }
+  });
+  dwtCache.put('dwt_ok_v2', '1', 21600);
+  return sheet;
+}
+
+function getDesignFeedbackLogSheet_() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  let sh = ss.getSheetByName(DESIGN_FEEDBACK_LOG_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(DESIGN_FEEDBACK_LOG_SHEET);
+    sh.appendRow(['Timestamp', 'Client', 'Item', 'Old Feedback', 'New Feedback', 'P.No Ref']);
+    sh.getRange(1, 1, 1, 6).setFontWeight('bold');
+  }
+  return sh;
+}
+
+function logDesignFeedbackChange_(clientName, item, oldFeedback, newFeedback, sno) {
+  if ((oldFeedback || '') === (newFeedback || '')) return;
+  getDesignFeedbackLogSheet_().appendRow([new Date(), clientName, item, oldFeedback || '-', newFeedback || '-', sno]);
+}
+
+function getDesignMasterData() {
+  const rows = getInquiriesRaw_({});
+  const projectCodes = [];
+  const projectCodeMap = {};
+  rows.forEach(function (r) {
+    if (r.status === 'Won' && r.projectCode && !projectCodeMap[r.projectCode]) {
+      projectCodes.push(r.projectCode);
+      projectCodeMap[r.projectCode] = {
+        clientName: r.clientName,
+        designer: r.boqSharedDesign || '',
+        boqAttachment: r.boqAttachment || '',
+        piAttachment: r.piAttachment || ''
+      };
+    }
+  });
+  return { projectCodes: projectCodes, projectCodeMap: projectCodeMap };
+}
+
+function getDesignWorkTrackerData() {
+  const sh = getDesignWTSheet_();
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return [];
+  const cols = Math.max(sh.getLastColumn(), DESIGN_WT_HEADERS.length);
+  const data = sh.getRange(2, 1, lastRow - 1, cols).getValues();
+  const rows = [];
+  data.forEach(function (r, i) {
+    // Skip rows where P.No, Client, and Item are all blank
+    if (!r[0] && !r[2] && !r[5]) return;
+    rows.push({
+      rowIndex: i + 2,
+      sno: r[0], projectCode: r[1], clientName: r[2],
+      dispatchDate: r[3] ? formatDate_(r[3]) : '',
+      area: r[4], item: r[5], qty: r[6],
+      finishes: r[7], startDwg: r[8], assignTo: r[9],
+      drawingStatus: normalizeDrawingStatus_(r[10], r[11]), feedback: r[12], checkedBy: r[13],
+      startDate: r[14] ? formatDate_(r[14]) : '',
+      attachment: r[15], attachmentHistory: r[16],
+      endDate: r[17] ? formatDate_(r[17]) : '',
+      sentToProduction: r[18] || 'Select',
+      remark: r[19], designer: r[20],
+      feedbackDate: r[21] ? formatDate_(r[21]) : '',
+      drawingNo: r[22] || '', jobCardLink: r[23] || '',
+      comments: r[24] || '',
+      priority: r[25] || 'Medium',
+      itemDispatchDate: r[26] ? formatDate_(r[26]) : '',
+      holdStatus: r[27] || 'Active',
+      designerCheck: String(r[28] || '').toLowerCase() === 'yes'
+    });
+  });
+  return rows;
+}
+
+let TZ_CACHE_ = '';
+function formatDate_(d) {
+  try {
+    if (!TZ_CACHE_) TZ_CACHE_ = Session.getScriptTimeZone();
+    return Utilities.formatDate(new Date(d), TZ_CACHE_, 'dd/MM/yyyy');
+  } catch (e) { return d; }
+}
+function normalizeDrawingStatus_(drawing, status) {
+  if (status === 'Completed' || drawing === 'Done') return 'Completed';
+  if (drawing === 'In Progress' || drawing === 'Started' || drawing === 'Hold') return 'In Progress';
+  return 'Not Started';
+}
+
+function parseDateInput_(v, fallback) {
+  if (v === undefined || v === null || v === '') return fallback;
+  if (v instanceof Date) return v;
+  const s = String(v).trim();
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (m) return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (m) return new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? fallback : d;
+}
+function computeStartDwg_(assignTo) { return assignTo ? 'Start' : 'Not Started'; }
+
+function addDesignWorkTrackerRowsBulk(projectCode, dispatchDate, items, token) {
+  getSession_(token);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const res = addDesignRowsBulkCore_(projectCode, dispatchDate, items);
+    bumpDesignVer_();
+    return res;
+  }
+  finally { lock.releaseLock(); }
+}
+
+function addDesignRowsBulkCore_OLD(projectCode, dispatchDate, items) {
+  if (!projectCode) throw new Error('Please select a project');
+  if (!items || !items.length) throw new Error('No items to add');
+  const sh = getDesignWTSheet_();
+  const info = getProjectInfo_(projectCode);
+  const clientName = info.clientName || '';
+  const designer = info.designer || '';
+  const lastRow = sh.getLastRow();
+  let newSno = 1;
+  if (lastRow >= 2) {
+    const lastSno = Number(sh.getRange(lastRow, 1).getValue()) || (lastRow - 1);
+    newSno = lastSno + 1;
+  }
+  // Shared dispatch date for all items of this project
+  const sharedDispatch = parseDateInput_(dispatchDate, '');
+  const rowsToAdd = [];
+  items.forEach(function (payload) {
+    const area = (payload.area || '').toString().trim();
+    const item = (payload.item || '').toString().trim();
+    const qty = payload.qty !== undefined && payload.qty !== '' ? Number(payload.qty) : '';
+    const priority = ['High', 'Medium', 'Low'].indexOf(payload.priority) !== -1 ? payload.priority : 'Medium';
+    const itemDispatch = parseDateInput_(payload.itemDispatchDate, '');
+    if (!item) return;
+    const row = new Array(DESIGN_WT_HEADERS.length).fill('');
+    row[0] = newSno;
+    row[1] = projectCode;
+    row[2] = clientName;
+    row[3] = sharedDispatch;
+    row[4] = area;
+    row[5] = item;
+    row[6] = qty;
+    row[7] = 'Not Selected';
+    row[8] = computeStartDwg_('');
+    row[9] = '';
+    row[10] = 'Not Started';
+    row[11] = 'Not Started';
+    row[18] = 'Select';
+    row[20] = designer;
+    row[25] = priority;
+    row[26] = itemDispatch;
+    row[27] = 'Active';
+    row[28] = '';
+    rowsToAdd.push(row);
+    newSno++;
+  });
+  if (!rowsToAdd.length) throw new Error('Item is required in every row');
+  sh.getRange(sh.getLastRow() + 1, 1, rowsToAdd.length, DESIGN_WT_HEADERS.length).setValues(rowsToAdd);
+  return { success: true, count: rowsToAdd.length };
+}
+
+function updateDesignWorkTrackerRow(rowIndex, payload) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const res = updateDesignRowCore_(rowIndex, payload);
+    bumpDesignVer_();
+    return res;
+  }
+  finally { lock.releaseLock(); }
+}
+
+function updateDesignRowCore_(rowIndex, payload) {
+  const sh = getDesignWTSheet_();
+  const ex = sh.getRange(rowIndex, 1, 1, DESIGN_WT_HEADERS.length).getValues()[0];
+  const src = payload.source || '';
+  if (payload.sno !== undefined && payload.sno !== null && payload.sno !== '' && String(ex[0]) !== String(payload.sno)) {
+    throw new Error('This row was changed by someone else (item added/deleted). Please click Refresh and try again.');
+  }
+  const master = { projectCodeMap: {} };
+  master.projectCodeMap[payload.projectCode || ex[1]] = getProjectInfo_(payload.projectCode || ex[1]);
+
+  const existingSno = ex[0];
+  const projectCode = payload.projectCode || ex[1];
+  const clientName = payload.clientName || ex[2];
+  const designer = (master.projectCodeMap[projectCode] && master.projectCodeMap[projectCode].designer) || '';
+
+  const assignTo = (src === 'designer' || payload.assignTo === undefined) ? ex[9] : payload.assignTo;
+  const startDwg = computeStartDwg_(assignTo);
+  const drawingStatus = (src === 'designer')
+    ? normalizeDrawingStatus_(ex[10], ex[11])
+    : (payload.drawingStatus || normalizeDrawingStatus_(ex[10], ex[11]));
+
+  let startDate = ex[14];
+  if (assignTo && !ex[9]) startDate = new Date();
+  else if (!assignTo) startDate = '';
+
+  const oldFeedback = ex[12] || '';
+  const newFeedback = (src === 'designer') ? oldFeedback : (payload.feedback || '');
+  let feedbackDate = ex[21];
+  if (newFeedback !== oldFeedback) {
+    feedbackDate = newFeedback ? new Date() : '';
+    logDesignFeedbackChange_(clientName, payload.item, oldFeedback, newFeedback, existingSno);
+  }
+
+  const checkedBy = (src === 'designer')
+    ? ex[13]
+    : (payload.checkedBy !== undefined ? payload.checkedBy : ex[13]);
+  if (String(checkedBy || '').trim() !== String(ex[13] || '').trim()) {
+    const sess = getSession_(payload._t);
+    if (!sess.draftAdmin && !isSuperAdmin_(payload._t)) throw new Error('Only the Drafting Admin can change Checked By.');
+  }
+
+  const finishes = (src === 'drafting') ? ex[7] : payload.finishes;
+  const priority = (src === 'drafting') ? (ex[25] || 'Medium') : (payload.priority || ex[25] || 'Medium');
+  const holdStatus = (src === 'drafting') ? (ex[27] || 'Active') : (payload.holdStatus || ex[27] || 'Active');
+
+  let designerCheck = ex[28];
+  const wasDesignerChecked = String(ex[28] || '').toLowerCase() === 'yes';
+  if (src !== 'drafting' && payload.designerCheck !== undefined) {
+    designerCheck = payload.designerCheck ? 'Yes' : '';
+  }
+  if (designerCheck === 'Yes' && !wasDesignerChecked && String(checkedBy || '').trim() === '') {
+    throw new Error('Designer Check unlocks only after the Drafting Team has checked this item (Checked By).');
+  }
+  if (String(ex[13] || '').trim() !== '' && String(checkedBy || '').trim() === '') {
+    designerCheck = '';
+  }
+
+  const sentToProduction = (src === 'designer')
+    ? (ex[18] || 'Select')
+    : (payload.sentToProduction || 'Select');
+  const wasSent = ex[18] === 'Sent to Production';
+  if (sentToProduction === 'Sent to Production') {
+    if (drawingStatus !== 'Completed') {
+      throw new Error('Drawing Status must be Completed for an item that is Sent to Production.');
+    }
+    if (holdStatus === 'On Hold') {
+      throw new Error('This item is On Hold. It cannot be Sent to Production.');
+    }
+  }
+  if (sentToProduction === 'Sent to Production' && !wasSent) {
+    const designerOk = String(designerCheck || '').toLowerCase() === 'yes';
+    const draftingOk = String(checkedBy || '').trim() !== '';
+    if (!designerOk || !draftingOk) {
+      throw new Error('Sent to Production needs both Designer Check and Drafting Check (Checked By).');
+    }
+  }
+
+  let endDate = '';
+  if (sentToProduction === 'Sent to Production') endDate = ex[17] || new Date();
+
+  const qty = payload.qty !== undefined && payload.qty !== '' ? Number(payload.qty) : '';
+  const dispatchDate = parseDateInput_(payload.dispatchDate, ex[3]);
+  const itemDispatchDate = payload.itemDispatchDate !== undefined
+    ? parseDateInput_(payload.itemDispatchDate, '')
+    : ex[26];
+
+  let drawingNo = ex[22];
+  let jobCardLink = ex[23];
+  if (sentToProduction === 'Sent to Production' && !wasSent) {
+    if (!drawingNo) drawingNo = generateDrawingNo_(existingSno);
+    jobCardLink = generateJobCardPdf_({
+      projectCode: projectCode, clientName: clientName, item: payload.item,
+      drawingNo: drawingNo, finishes: finishes, qty: qty
+    });
+  }
+
+  const rowValues = [
+    projectCode, clientName, dispatchDate, payload.area, payload.item, qty,
+    finishes, startDwg, assignTo, drawingStatus, drawingStatus,
+    newFeedback, checkedBy || '', startDate, ex[15], ex[16],
+    endDate, sentToProduction,
+    payload.remark !== undefined ? payload.remark : ex[19],
+    designer, feedbackDate, drawingNo, jobCardLink,
+    payload.comments || ex[24], priority, itemDispatchDate, holdStatus, designerCheck
+  ];
+  sh.getRange(rowIndex, 2, 1, rowValues.length).setValues([rowValues]);
+  return { success: true, drawingNo: drawingNo, jobCardLink: jobCardLink };
+}
+
+function updateDesignWorkTrackerRow_OLD(rowIndex, payload) {
+  const sh = getDesignWTSheet_();
+  const master = getDesignMasterData();
+  const ex = sh.getRange(rowIndex, 1, 1, DESIGN_WT_HEADERS.length).getValues()[0];
+
+  const existingSno = ex[0];
+  const projectCode = payload.projectCode || ex[1];
+  const clientName = payload.clientName || ex[2];
+  const designer = (master.projectCodeMap[projectCode] && master.projectCodeMap[projectCode].designer) || '';
+
+  const assignTo = payload.assignTo !== undefined ? payload.assignTo : ex[9];
+  const startDwg = computeStartDwg_(assignTo);
+  const drawingStatus = payload.drawingStatus || normalizeDrawingStatus_(ex[10], ex[11]);
+
+  let startDate = ex[14];
+  if (assignTo && !ex[9]) startDate = new Date();
+  else if (!assignTo) startDate = '';
+
+  const newFeedback = payload.feedback || '';
+  const oldFeedback = ex[12] || '';
+  let feedbackDate = ex[21];
+  if (newFeedback !== oldFeedback) {
+    feedbackDate = newFeedback ? new Date() : '';
+    logDesignFeedbackChange_(clientName, payload.item, oldFeedback, newFeedback, existingSno);
+  }
+
+  const checkedBy = payload.checkedBy !== undefined ? payload.checkedBy : ex[13];
+  const designerCheck = payload.designerCheck !== undefined ? (payload.designerCheck ? 'Yes' : '') : ex[28];
+  const priority = payload.priority || ex[25] || 'Medium';
+  const holdStatus = payload.holdStatus || ex[27] || 'Active';
+
+  const sentToProduction = payload.sentToProduction || 'Select';
+  const wasSent = ex[18] === 'Sent to Production';
+  if (sentToProduction === 'Sent to Production' && !wasSent) {
+    const designerOk = String(designerCheck || '').toLowerCase() === 'yes';
+    const draftingOk = String(checkedBy || '').trim() !== '';
+    if (!designerOk || !draftingOk) {
+      throw new Error('Sent to Production needs both Designer Check and Drafting Check (Checked By).');
+    }
+  }
+
+  let endDate = '';
+  if (sentToProduction === 'Sent to Production') endDate = ex[17] || new Date();
+
+  const qty = payload.qty !== undefined && payload.qty !== '' ? Number(payload.qty) : '';
+  const dispatchDate = parseDateInput_(payload.dispatchDate, ex[3]);
+  const itemDispatchDate = payload.itemDispatchDate !== undefined
+    ? parseDateInput_(payload.itemDispatchDate, '')
+    : ex[26];
+
+  let drawingNo = ex[22];
+  let jobCardLink = ex[23];
+  if (sentToProduction === 'Sent to Production' && !wasSent) {
+    if (!drawingNo) drawingNo = generateDrawingNo_(existingSno);
+    jobCardLink = generateJobCardPdf_({
+      projectCode: projectCode, clientName: clientName, item: payload.item,
+      drawingNo: drawingNo, finishes: payload.finishes, qty: qty
+    });
+  }
+
+  const rowValues = [
+    projectCode, clientName, dispatchDate, payload.area, payload.item, qty,
+    payload.finishes, startDwg, assignTo, drawingStatus, drawingStatus,
+    newFeedback, checkedBy || '', startDate, ex[15], ex[16],
+    endDate, sentToProduction, payload.remark, designer, feedbackDate, drawingNo, jobCardLink,
+    payload.comments || ex[24], priority, itemDispatchDate, holdStatus, designerCheck
+  ];
+  sh.getRange(rowIndex, 2, 1, rowValues.length).setValues([rowValues]);
+  return { success: true, drawingNo: drawingNo, jobCardLink: jobCardLink };
+}
+
+function generateDrawingNo_(sno) {
+  const now = new Date();
+  const yy = Utilities.formatDate(now, Session.getScriptTimeZone(), 'yy');
+  const mm = Utilities.formatDate(now, Session.getScriptTimeZone(), 'MM');
+  return 'BS/' + yy + '/' + mm + '/' + String(Number(sno) || 0).padStart(2, '0');
+}
+
+function generateJobCardPdf_(data) {
+  const orderDate = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'dd-MMM-yyyy');
+  let materialRows = '';
+  for (let i = 1; i <= 22; i++) {
+    materialRows += '<tr style="height:30px;"><td>' + i + '</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td></tr>';
+  }
+  const html =
+    '<html><body style="font-family:Arial, sans-serif;">' +
+    '<h2 style="text-align:center;">JOB CARD</h2>' +
+    '<table border="1" cellpadding="6" cellspacing="0" style="width:100%;border-collapse:collapse;">' +
+    '<tr><td><b>CLIENT NAME</b></td><td>' + (data.clientName || '') + '</td><td><b>ITEM</b></td><td>' + (data.item || '') + '</td></tr>' +
+    '<tr><td><b>DRAWING NO.</b></td><td>' + (data.drawingNo || '') + '</td><td><b>FINISH</b></td><td>' + (data.finishes || 'As per selection') + '</td></tr>' +
+    '<tr><td><b>CONTRACTOR</b></td><td>&nbsp;</td><td><b>QUANTITY</b></td><td>' + (data.qty || '') + '</td></tr>' +
+    '</table><br>' +
+    '<table border="1" cellpadding="6" cellspacing="0" style="width:50%;border-collapse:collapse;">' +
+    '<tr><td><b>DATE OF ORDER</b></td><td>' + orderDate + '</td></tr>' +
+    '<tr><td><b>DELIVERY DATE</b></td><td>&nbsp;</td></tr>' +
+    '</table><br>' +
+    '<b>MATERIAL LIST</b>' +
+    '<table border="1" cellpadding="6" cellspacing="0" style="width:100%;border-collapse:collapse;">' +
+    '<tr><th style="width:8%;">SR.NO.</th><th style="width:34%;">MATERIAL</th><th style="width:16%;">QUANTITY</th><th style="width:20%;">MAKE</th><th style="width:22%;">ISSUED ON</th></tr>' +
+    materialRows + '</table></body></html>';
+
+  const fileName = 'JobCard_' + (data.projectCode || 'NA') + '_' + (data.item || 'ITEM').toString().toUpperCase().replace(/[^A-Z0-9]+/g, '_') + '.pdf';
+  const htmlBlob = Utilities.newBlob(html, 'text/html', 'JobCard.html');
+  const pdfBlob = htmlBlob.getAs('application/pdf').setName(fileName);
+  const folder = DriveApp.getFolderById(DRIVE_FOLDER_ID);
+  const file = folder.createFile(pdfBlob);
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  return file.getUrl();
+}
+
+function deleteDesignWorkTrackerRow(rowIndex, sno, token) {
+  getSession_(token);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = getDesignWTSheet_();
+    if (sno !== undefined && sno !== null && String(sh.getRange(rowIndex, 1).getValue()) !== String(sno)) {
+      throw new Error('This row was changed by someone else. Please click Refresh and try again.');
+    }
+    sh.deleteRow(rowIndex);
+    bumpDesignVer_();
+  } finally { lock.releaseLock(); }
+  return { success: true };
+}
+
+function deleteDesignWorkTrackerRowsBulk(rowIndexes) {
+  if (!rowIndexes || !rowIndexes.length) throw new Error('No rows selected');
+  const sh = getDesignWTSheet_();
+  rowIndexes.slice().sort(function (a, b) { return b - a; }).forEach(function (idx) { sh.deleteRow(idx); });
+  return { success: true, count: rowIndexes.length };
+}
+
+function canManageDrawing_(token) {
+  const s = getSession_(token);
+  return !!(s.draftAdmin || s.isAdmin || s.realAdmin);
+}
+
+function deleteDesignDrawingAttachment(rowIndex, sno, token) {
+  if (!canManageDrawing_(token)) throw new Error('Only the Drafting Admin or Admin can delete an uploaded drawing.');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = getDesignWTSheet_();
+    if (sno !== undefined && sno !== null && sno !== '' && String(sh.getRange(rowIndex, 1).getValue()) !== String(sno)) {
+      throw new Error('This row was changed by someone else. Please click Refresh and try again.');
+    }
+    let history = [];
+    const raw = sh.getRange(rowIndex, 17).getValue();
+    if (raw) {
+      try { history = JSON.parse(raw); if (!Array.isArray(history)) history = []; }
+      catch (e) { history = []; }
+    }
+    history.pop(); // latest version hatao; pichla version current ban jayega
+    const last = history.length ? history[history.length - 1] : null;
+    sh.getRange(rowIndex, 16).setValue(last ? JSON.stringify(last) : '');
+    sh.getRange(rowIndex, 17).setValue(history.length ? JSON.stringify(history) : '');
+    bumpDesignVer_();
+    return { success: true, history: history };
+  } finally { lock.releaseLock(); }
+}
+
+function uploadDesignDrawingAttachment(rowIndex, base64Data, fileName, mimeType, stage, token) {
+  const res = uploadDesignDrawingAttachmentCore_(rowIndex, base64Data, fileName, mimeType, stage, token);
+  bumpDesignVer_();
+  return res;
+}
+
+function uploadDesignDrawingAttachmentCore_(rowIndex, base64Data, fileName, mimeType, stage, token) {
+  getSession_(token);
+  const hasExisting = !!String(getDesignWTSheet_().getRange(rowIndex, 16).getValue() || '').trim();
+  if (hasExisting && !canManageDrawing_(token)) {
+    throw new Error('Only the Drafting Admin or Admin can replace an uploaded drawing.');
+  }
+  const folder = DriveApp.getFolderById(DRIVE_FOLDER_ID);
+  const bytes = Utilities.base64Decode(base64Data);
+  const blob = Utilities.newBlob(bytes, mimeType, fileName);
+  const file = folder.createFile(blob);
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  const url = file.getUrl();
+
+  const sh = getDesignWTSheet_();
+  const existingHistoryRaw = sh.getRange(rowIndex, 17).getValue();
+  let history = [];
+  if (existingHistoryRaw) {
+    try { history = JSON.parse(existingHistoryRaw); if (!Array.isArray(history)) history = []; }
+    catch (e) { history = []; }
+  }
+  const entry = { name: fileName, url: url, stage: stage || 'Original', timestamp: new Date().toISOString() };
+  history.push(entry);
+  sh.getRange(rowIndex, 16).setValue(JSON.stringify(entry));
+  sh.getRange(rowIndex, 17).setValue(JSON.stringify(history));
+  return { success: true, entry: entry, history: history };
+}
+
+function uploadDesignDrawingAttachment_OLD_(rowIndex, base64Data, fileName, mimeType, stage) {
+  const folder = DriveApp.getFolderById(DRIVE_FOLDER_ID);
+  const bytes = Utilities.base64Decode(base64Data);
+  const blob = Utilities.newBlob(bytes, mimeType, fileName);
+  const file = folder.createFile(blob);
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  const url = file.getUrl();
+
+  const sh = getDesignWTSheet_();
+  const existingHistoryRaw = sh.getRange(rowIndex, 17).getValue();
+  let history = [];
+  if (existingHistoryRaw) {
+    try { history = JSON.parse(existingHistoryRaw); if (!Array.isArray(history)) history = []; }
+    catch (e) { history = []; }
+  }
+  const entry = { name: fileName, url: url, stage: stage || 'Original', timestamp: new Date().toISOString() };
+  history.push(entry);
+  sh.getRange(rowIndex, 16).setValue(JSON.stringify(entry));
+  sh.getRange(rowIndex, 17).setValue(JSON.stringify(history));
+  return { success: true, entry: entry, history: history };
+}
+
+function getDesignDashboardData_OLD(filters) {
+  filters = filters || {};
+  let rows = scopeDesignRows_(getDesignWorkTrackerData(), getSession_(filters._t));
+  if (filters.projectCode) rows = rows.filter(function (r) { return r.projectCode === filters.projectCode; });
+  if (filters.assignTo) rows = rows.filter(function (r) { return r.assignTo === filters.assignTo; });
+  if (filters.drawingStatus) rows = rows.filter(function (r) { return r.drawingStatus === filters.drawingStatus; });
+  if (filters.feedback) rows = rows.filter(function (r) { return r.feedback === filters.feedback; });
+
+  const assigneeWise = {}, clientWise = {}, statusWise = {}, feedbackWise = {}, sentWise = {}, checkedByWise = {}, finishesWise = {}, priorityWise = {};
+  let holdCount = 0;
+  let feedbackGivenCount = 0;
+  rows.forEach(function (r) {
+    const a = r.assignTo || 'Unassigned'; assigneeWise[a] = (assigneeWise[a] || 0) + 1;
+    const c = r.clientName || 'Unknown'; clientWise[c] = (clientWise[c] || 0) + 1;
+    const s = r.drawingStatus || 'Unknown'; statusWise[s] = (statusWise[s] || 0) + 1;
+    const f = r.feedback || 'No Feedback'; feedbackWise[f] = (feedbackWise[f] || 0) + 1;
+    if (r.feedback) feedbackGivenCount++;
+    const sp = r.sentToProduction === 'Sent to Production' ? 'Sent to Production' : 'Not Sent';
+    sentWise[sp] = (sentWise[sp] || 0) + 1;
+    const cb = r.checkedBy || 'Not Checked'; checkedByWise[cb] = (checkedByWise[cb] || 0) + 1;
+    const fn = r.finishes || 'Not Selected'; finishesWise[fn] = (finishesWise[fn] || 0) + 1;
+    const pr = r.priority || 'Medium'; priorityWise[pr] = (priorityWise[pr] || 0) + 1;
+    if (r.holdStatus === 'On Hold') holdCount++;
+  });
+  return { total: rows.length, feedbackGivenCount, assigneeWise, clientWise, statusWise, feedbackWise, sentWise, checkedByWise, finishesWise, priorityWise, holdCount, rows };
+}
+
+function exportDesignWorkTrackerDataToCsv(filters) {
+  filters = filters || {};
+  let rows = scopeDesignRows_(getDesignWorkTrackerData(), getSession_(filters._t));
+  if (filters.projectCode) rows = rows.filter(function (r) { return r.projectCode === filters.projectCode; });
+  if (filters.assignTo) rows = rows.filter(function (r) { return r.assignTo === filters.assignTo; });
+  if (filters.drawingStatus) rows = rows.filter(function (r) { return r.drawingStatus === filters.drawingStatus; });
+  if (filters.feedback) rows = rows.filter(function (r) { return r.feedback === filters.feedback; });
+
+  const headers = ['P.No','Project Code','Client','Dispatch Date','Area','Item','Qty','Finishes','Start Dwg','Assign To','Drawing Status','Feedback','Checked By','Start Date','Attachment','End Date','Sent to Production','Remark','Designer','Feedback Date','Drawing No','Job Card Link','Comments','Priority','Item Dispatch Date','Hold','Designer Check'];
+  let csv = headers.join(',') + '\n';
+  rows.forEach(function (r) {
+    const row = [r.sno,r.projectCode,r.clientName,r.dispatchDate,r.area,r.item,r.qty,r.finishes,r.startDwg,r.assignTo,r.drawingStatus,r.feedback,r.checkedBy,r.startDate,r.attachment,r.endDate,r.sentToProduction,r.remark,r.designer,r.feedbackDate,r.drawingNo,r.jobCardLink,r.comments,r.priority,r.itemDispatchDate,r.holdStatus,r.designerCheck ? 'Yes' : '']
+      .map(function (v) { return '"' + (v || '').toString().replace(/"/g, '""') + '"'; }).join(',');
+    csv += row + '\n';
+  });
+  return csv;
+}
+
+// ============ SALES DASHBOARD ============
+function getSalesDashboardData(filters) {
+  filters = filters || {};
+  if (isSalesLimited_(getSession_(filters._t))) throw new Error('Not allowed');
+  const rows = getInquiries(filters);
+  const summary = buildReportSummary_(rows);
+
+  const trendMap = {};
+  rows.forEach(function (r) {
+    if (!r.entryDate) return;
+    const d = new Date(r.entryDate);
+    const ym = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+    if (!trendMap[ym]) trendMap[ym] = { total: 0, won: 0, lost: 0 };
+    trendMap[ym].total++;
+    if (r.status === 'Won') trendMap[ym].won++;
+    if (r.status === 'Lost') trendMap[ym].lost++;
+  });
+  const trendKeys = Object.keys(trendMap).sort();
+
+  return {
+    summary: summary,
+    byStatus: summary.byStatus,
+    bySubmitter: summary.bySubmitter,
+    byLeadSource: summary.byLeadSource,
+    wonStage: summary.wonStage,
+    trend: {
+      labels: trendKeys,
+      total: trendKeys.map(function (k) { return trendMap[k].total; }),
+      won: trendKeys.map(function (k) { return trendMap[k].won; }),
+      lost: trendKeys.map(function (k) { return trendMap[k].lost; })
+    },
+    total: rows.length
+  };
+}
+// MASTER se sirf ek project ki info (poori sheet ki jagah sirf Project Code column padhta hai)
+function getProjectInfo_(projectCode) {
+  const empty = { clientName: '', designer: '' };
+  const code = String(projectCode || '').trim();
+  if (!code) return empty;
+  const sh = getSheet_();
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return empty;
+  const codes = sh.getRange(2, 15, lastRow - 1, 1).getValues();
+  for (let i = 0; i < codes.length; i++) {
+    if (String(codes[i][0]).trim() === code) {
+      const r = sh.getRange(i + 2, 1, 1, HEADERS.length).getValues()[0];
+      if (r[6] !== 'Won') return empty;
+      return { clientName: r[1], designer: r[11] || '' };
+    }
+  }
+  return empty;
+}
+
+// Contiguous rows ko ek saath delete karta hai (bahut fast)
+function deleteRowsGrouped_(sh, rowIndexes) {
+  const rows = rowIndexes.slice().sort(function (a, b) { return b - a; });
+  let i = 0;
+  while (i < rows.length) {
+    const start = rows[i];
+    let count = 1;
+    while (i + count < rows.length && rows[i + count] === start - count) count++;
+    sh.deleteRows(start - count + 1, count);
+    i += count;
+  }
+  return rows.length;
+}
+
+// Purane "Sent to Production" items (90 din se zyada) ko 'Desiner Archive' sheet me move karta hai.
+// Pehle sheet ki copy bana kar editor se ek baar manually run karke dekho. Chaho to monthly trigger laga do.
+function archiveOldDesignItems() {
+  const KEEP_DAYS = 90;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const sh = getDesignWTSheet_();
+    const lastRow = sh.getLastRow();
+    if (lastRow < 2) { Logger.log('Nothing to archive'); return; }
+    const cols = DESIGN_WT_HEADERS.length;
+    const data = sh.getRange(2, 1, lastRow - 1, cols).getValues();
+    const cutoff = new Date(Date.now() - KEEP_DAYS * 86400000);
+    const out = [], idx = [];
+    data.forEach(function (r, i) {
+      if (r[18] === 'Sent to Production' && r[17] instanceof Date && r[17] < cutoff) { out.push(r); idx.push(i + 2); }
+    });
+    if (!out.length) { Logger.log('Nothing to archive'); return; }
+    if (out.length > 2000) { out.length = 2000; idx.length = 2000; }   // ek run me max 2000 rows
+    let ar = ss.getSheetByName('Desiner Archive') || ss.insertSheet('Desiner Archive');
+    if (ar.getMaxColumns() < cols) ar.insertColumnsAfter(ar.getMaxColumns(), cols - ar.getMaxColumns());
+    ar.getRange(1, 1, 1, cols).setValues([DESIGN_WT_HEADERS]).setFontWeight('bold');
+    ar.setFrozenRows(1);
+    const start = ar.getLastRow() + 1;
+    ar.getRange(start, 1, out.length, cols).setValues(out);
+    SpreadsheetApp.flush();
+    if (ar.getLastRow() < start + out.length - 1) throw new Error('Archive write failed, nothing deleted.');
+    deleteRowsGrouped_(sh, idx);
+    bumpDesignVer_();
+    Logger.log(out.length + ' rows archived');
+  } finally { lock.releaseLock(); }
+}
+
+/* ============================================================
+   LARGE DATA SUPPORT (50,000+ Designer/Drafting rows)
+   Block A = columns A..O (index 0..14), Block B = columns R..AC (index 17..28)
+   P,Q (drawing attachment + history) sirf page ki rows ke liye alag padhe jaate hain.
+   ============================================================ */
+
+function dzBlank_(a) { return !a[0] && !a[2] && !a[5]; }
+
+function dzDims_() {
+  return {
+    projectCode: function (a, b) { return String(a[1] || ''); },
+    assignTo: function (a, b) { return String(a[9] || ''); },
+    drawingStatus: function (a, b) { return normalizeDrawingStatus_(a[10], a[11]); },
+    feedback: function (a, b) { return String(a[12] || ''); },
+    priority: function (a, b) { return String(b[8] || '') || 'Medium'; }
+  };
+}
+
+function dzScopeFn_(s) {
+  if (s.isAdmin) return function () { return true; };
+  const me = String(s.name).trim().toLowerCase();
+  const isDes = s.roles.indexOf('designer') !== -1;
+  const isAsg = s.roles.indexOf('assign') !== -1;
+  if (isAsg && s.draftAdmin) return function () { return true; };
+  return function (a, b) {
+    return (isDes && String(b[3] || '').trim().toLowerCase() === me) ||
+           (isAsg && String(a[9] || '').trim().toLowerCase() === me);
+  };
+}
+
+function designRead_() {
+  const sh = getDesignWTSheet_();
+  const n = sh.getLastRow() - 1;
+  if (n < 1) return { sh: sh, n: 0, A: [], B: [] };
+  return {
+    sh: sh, n: n,
+    A: sh.getRange(2, 1, n, 15).getValues(),
+    B: sh.getRange(2, 18, n, 12).getValues()
+  };
+}
+
+function designFull_(a, p, q, b) {
+  return a.concat([p === undefined ? '' : p, q === undefined ? '' : q], b);
+}
+
+function designRowObj_(r, rowIndex) {
+  return {
+    rowIndex: rowIndex,
+    sno: r[0], projectCode: r[1], clientName: r[2],
+    dispatchDate: r[3] ? formatDate_(r[3]) : '',
+    area: r[4], item: r[5], qty: r[6],
+    finishes: r[7], startDwg: r[8], assignTo: r[9],
+    drawingStatus: normalizeDrawingStatus_(r[10], r[11]), feedback: r[12], checkedBy: r[13],
+    startDate: r[14] ? formatDate_(r[14]) : '',
+    attachment: r[15], attachmentHistory: r[16],
+    endDate: r[17] ? formatDate_(r[17]) : '',
+    sentToProduction: r[18] || 'Select',
+    remark: r[19], designer: r[20],
+    feedbackDate: r[21] ? formatDate_(r[21]) : '',
+    drawingNo: r[22] || '', jobCardLink: r[23] || '',
+    comments: r[24] || '',
+    priority: r[25] || 'Medium',
+    itemDispatchDate: r[26] ? formatDate_(r[26]) : '',
+    holdStatus: r[27] || 'Active',
+    designerCheck: String(r[28] || '').toLowerCase() === 'yes'
+  };
+}
+
+/** Page ki rows ke P,Q columns padhta hai (contiguous runs me, taaki fast rahe). */
+function dzReadPQ_(sh, idxs) {
+  const out = new Array(idxs.length);
+  if (!idxs.length) return out;
+  const runs = [];
+  let st = 0;
+  for (let x = 1; x <= idxs.length; x++) {
+    if (x === idxs.length || idxs[x] !== idxs[x - 1] + 1) { runs.push([st, x - 1]); st = x; }
+  }
+  if (runs.length <= 25) {
+    runs.forEach(function (r) {
+      const vals = sh.getRange(idxs[r[0]] + 2, 16, r[1] - r[0] + 1, 2).getValues();
+      for (let x = r[0]; x <= r[1]; x++) out[x] = vals[x - r[0]];
+    });
+  } else {
+    const lo = Math.min.apply(null, idxs), hi = Math.max.apply(null, idxs);
+    const vals = sh.getRange(lo + 2, 16, hi - lo + 1, 2).getValues();
+    for (let x = 0; x < idxs.length; x++) out[x] = vals[idxs[x] - lo];
+  }
+  return out;
+}
+
+/** Ek page (newest first) + total + filter counts (facets). Filters server par lagte hain. */
+function getDesignPage(token, req) {
+  const s = getSession_(token);
+  const ver = dzVer_();
+  req = req || {};
+  const f = req.filters || {};
+  const size = Math.max(10, Math.min(500, Number(req.pageSize) || 100));
+  const pgKey = 'dp_' + ver + '_' + Utilities.base64EncodeWebSafe(Utilities.computeDigest(
+    Utilities.DigestAlgorithm.MD5,
+    JSON.stringify([s.name, s.roles, !!s.isAdmin, !!s.draftAdmin, f, Number(req.page) || 1, size, req.sort || null])
+  )) + '_';
+  const pgHit = cacheGetBig_(pgKey);
+  if (pgHit) { try { return JSON.parse(pgHit); } catch (e) {} }
+  const d = designRead_();
+  const dims = dzDims_();
+  const keys = Object.keys(dims);
+  const facets = {};
+  keys.forEach(function (k) { facets[k] = { _all: 0 }; });
+  const inScope = dzScopeFn_(s);
+  const matched = [];
+  const extraOk = dzExtraFn_(f);
+
+  for (let i = 0; i < d.n; i++) {
+    const a = d.A[i], b = d.B[i];
+    if (dzBlank_(a) || !inScope(a, b)) continue;
+    if (!extraOk(a, b)) continue;
+    let fails = 0, failKey = '', failVal = '';
+    const vals = [];
+    for (let j = 0; j < keys.length; j++) {
+      const k = keys[j];
+      const v = dims[k](a, b);
+      vals[j] = v;
+      if (f[k] && v !== String(f[k])) { fails++; failKey = k; failVal = v; if (fails > 1) break; }
+    }
+    if (fails === 0) {
+      matched.push(i);
+      for (let j = 0; j < keys.length; j++) {
+        const fk = facets[keys[j]];
+        fk._all++;
+        if (vals[j]) fk[vals[j]] = (fk[vals[j]] || 0) + 1;
+      }
+    } else if (fails === 1) {
+      const fk = facets[failKey];
+      fk._all++;
+      if (failVal) fk[failVal] = (fk[failVal] || 0) + 1;
+    }
+  }
+
+  if (req.sort && req.sort.key) {
+    // matched list display order ka ulta hota hai (client reverse karke dikhata hai)
+    const sk = String(req.sort.key);
+    const mult = req.sort.dir === 'desc' ? 1 : -1;
+    const vals = {};
+    matched.forEach(function (i) { vals[i] = dzSortVal_(sk, d.A[i], d.B[i]); });
+    matched.sort(function (x, y) {
+      const u = vals[x], v = vals[y];
+      const c = u < v ? -1 : (u > v ? 1 : 0);
+      return (c * mult) || (x - y);
+    });
+  }
+  const total = matched.length;
+  const pages = Math.max(1, Math.ceil(total / size));
+  const page = Math.min(Math.max(1, Number(req.page) || 1), pages);
+  const endExcl = total - (page - 1) * size;
+  const startIdx = Math.max(0, endExcl - size);
+  const pick = matched.slice(startIdx, endExcl);      // sheet order (ascending); client newest-first dikhata hai
+  const pq = dzReadPQ_(d.sh, pick);
+  const imgs = dzReadImages_(d.sh, pick);
+  const rows = pick.map(function (i, x) {
+    const o = designRowObj_(designFull_(d.A[i], pq[x][0], pq[x][1], d.B[i]), i + 2);
+    o.itemImages = imgs[x];
+    return o;
+  });
+  const out = { rows: rows, total: total, page: page, pages: pages, pageSize: size, facets: facets, ver: ver };
+  try {
+    const js = JSON.stringify(out);
+    if (js.length < 600000) cachePutBig_(pgKey, js, 300);
+  } catch (e) {}
+  return out;
+}
+
+/** Project dropdown data. Non-admin ke liye sirf 3 narrow columns padhta hai (poori sheet nahi). */
+function getDesignMasterDataForUser(token) {
+  const s = getSession_(token);
+  const inquiries = getInquiriesRaw_({});
+  const master = buildDesignMaster_(inquiries);
+  if (s.isAdmin) return master;
+  const allowed = {};
+  scopeInquiries_(inquiries, s).forEach(function (r) { if (r.projectCode) allowed[r.projectCode] = true; });
+  const sh = getDesignWTSheet_();
+  const n = sh.getLastRow() - 1;
+  if (n >= 1) {
+    const proj = sh.getRange(2, 2, n, 1).getValues();
+    const asg = sh.getRange(2, 10, n, 1).getValues();
+    const des = sh.getRange(2, 21, n, 1).getValues();
+    const me = String(s.name).trim().toLowerCase();
+    const isDes = s.roles.indexOf('designer') !== -1;
+    const isAsg = s.roles.indexOf('assign') !== -1;
+    const all = isAsg && s.draftAdmin;
+    for (let i = 0; i < n; i++) {
+      const code = String(proj[i][0] || '').trim();
+      if (!code) continue;
+      if (all ||
+          (isDes && String(des[i][0] || '').trim().toLowerCase() === me) ||
+          (isAsg && String(asg[i][0] || '').trim().toLowerCase() === me)) allowed[code] = true;
+    }
+  }
+  const codes = master.projectCodes.filter(function (c) { return allowed[c]; });
+  const map = {};
+  codes.forEach(function (c) { map[c] = master.projectCodeMap[c]; });
+  return { projectCodes: codes, projectCodeMap: map };
+}
+
+function topN_(obj, n) {
+  const keys = Object.keys(obj).sort(function (x, y) { return obj[y] - obj[x]; });
+  if (keys.length <= n) return obj;
+  const out = {};
+  let rest = 0;
+  keys.forEach(function (k, i) { if (i < n) out[k] = obj[k]; else rest += obj[k]; });
+  out['Others'] = rest;
+  return out;
+}
+
+/** Dashboard: sirf ginti bhejta hai (rows nahi). */
+function getDesignDashboardData(filters) {
+  filters = filters || {};
+  const s = getSession_(filters._t);
+  const dashCache = CacheService.getScriptCache();
+  const dashKey = 'dd_' + dzVer_() + '_' + Utilities.base64EncodeWebSafe(Utilities.computeDigest(
+    Utilities.DigestAlgorithm.MD5,
+    JSON.stringify([s.name, s.roles, !!s.isAdmin, !!s.draftAdmin,
+      filters.projectCode || '', filters.assignTo || '', filters.drawingStatus || '', filters.feedback || ''])
+  ));
+  const dashHit = dashCache.get(dashKey);
+  if (dashHit) { try { return JSON.parse(dashHit); } catch (e) {} }
+  const d = designRead_();
+  const inScope = dzScopeFn_(s);
+  const assigneeWise = {}, clientWise = {}, statusWise = {}, feedbackWise = {}, sentWise = {}, checkedByWise = {}, finishesWise = {}, priorityWise = {};
+  let total = 0, holdCount = 0, feedbackGivenCount = 0;
+  const trendMap = {};
+  const inc = function (o, k) { o[k] = (o[k] || 0) + 1; };
+  for (let i = 0; i < d.n; i++) {
+    const a = d.A[i], b = d.B[i];
+    if (dzBlank_(a) || !inScope(a, b)) continue;
+    const status = normalizeDrawingStatus_(a[10], a[11]);
+    if (filters.projectCode && String(a[1]) !== String(filters.projectCode)) continue;
+    if (filters.assignTo && String(a[9]) !== String(filters.assignTo)) continue;
+    if (filters.drawingStatus && status !== filters.drawingStatus) continue;
+    if (filters.feedback && String(a[12]) !== String(filters.feedback)) continue;
+    total++;
+    inc(assigneeWise, a[9] || 'Unassigned');
+    inc(clientWise, a[2] || 'Unknown');
+    inc(statusWise, status);
+    inc(feedbackWise, a[12] || 'No Feedback');
+    if (a[12]) feedbackGivenCount++;
+    inc(sentWise, b[1] === 'Sent to Production' ? 'Sent to Production' : 'Not Sent');
+    inc(checkedByWise, a[13] || 'Not Checked');
+    inc(finishesWise, a[7] || 'Not Selected');
+    inc(priorityWise, b[8] || 'Medium');
+    if (b[10] === 'On Hold') holdCount++;
+    if (a[3] instanceof Date) {
+      const mk = a[3].getFullYear() + '-' + String(a[3].getMonth() + 1).padStart(2, '0');
+      const tm = trendMap[mk] || (trendMap[mk] = { total: 0, completed: 0, sent: 0 });
+      tm.total++;
+      if (status === 'Completed') tm.completed++;
+      if (b[1] === 'Sent to Production') tm.sent++;
+    }
+  }
+  const out = {
+    total: total, feedbackGivenCount: feedbackGivenCount, assigneeWise: assigneeWise,
+    clientWise: topN_(clientWise, 12), statusWise: statusWise, feedbackWise: feedbackWise,
+    sentWise: sentWise, checkedByWise: checkedByWise, finishesWise: finishesWise,
+    priorityWise: priorityWise, holdCount: holdCount, trend: dzTrend_(trendMap)
+  };
+  try {
+    const js = JSON.stringify(out);
+    if (js.length < 90000) dashCache.put(dashKey, js, 300);
+  } catch (e) {}
+  return out;
+}
+
+/* ---------- EXPORT (server side CSV) ---------- */
+function attUrl_(val) {
+  if (!val) return '';
+  try { const o = JSON.parse(val); if (o && o.url) return o.url; } catch (e) {}
+  return String(val);
+}
+
+function dzDateFmt_() {
+  const memo = {};
+  return function (d) {
+    if (!d) return '';
+    if (!(d instanceof Date)) return String(d);
+    const k = d.getTime();
+    if (memo[k] === undefined) memo[k] = formatDate_(d);
+    return memo[k];
+  };
+}
+
+function dzCsv_(lines) {
+  return '\ufeff' + lines.map(function (r) {
+    return r.map(function (v) {
+      return '"' + String(v === null || v === undefined ? '' : v).replace(/"/g, '""') + '"';
+    }).join(',');
+  }).join('\r\n');
+}
+
+function exportDesignRows(token, req) {
+  const s = getSession_(token);
+  req = req || {};
+  const mode = req.mode === 'designer' ? 'designer' : 'drafting';
+  const f = req.filters || {};
+  const d = designRead_();
+  const dims = dzDims_();
+  const keys = Object.keys(dims);
+  const inScope = dzScopeFn_(s);
+  const pick = [];
+  const extraOk = dzExtraFn_(f);
+  for (let i = 0; i < d.n; i++) {
+    const a = d.A[i], b = d.B[i];
+    if (dzBlank_(a) || !inScope(a, b)) continue;
+    if (!extraOk(a, b)) continue;
+    let ok = true;
+    for (let j = 0; j < keys.length; j++) {
+      const k = keys[j];
+      if (f[k] && dims[k](a, b) !== String(f[k])) { ok = false; break; }
+    }
+    if (ok) pick.push(i);
+  }
+  if (!pick.length) return { count: 0 };
+
+  const pcol = d.sh.getRange(2, 16, d.n, 1).getValues();
+  const fd = dzDateFmt_();
+  const imgCol = d.sh.getRange(2, ITEM_IMG_COL, d.n, 1).getValues();
+  const lines = [];
+  lines.push(mode === 'designer'
+    ? ['P.No', 'Project', 'Client', 'Project Lead', 'Area', 'Item', 'Qty', 'Item Images', 'Handover Date', 'Priority', 'Item Dispatch Date', 'Finishes', 'Hold', 'Designer Check', 'Drawing Status', 'Drawing Link']
+    : ['P.No', 'Project', 'Client', 'Project Lead', 'Area', 'Item', 'Qty', 'Item Images', 'Priority', 'Handover Date', 'Item Dispatch Date', 'Hold', 'Designer Check', 'Finishes', 'Assign To', 'Drawing Status', 'Feedback', 'Start Date', 'Drawing Link', 'Checked By', 'Sent to Production', 'End Date', 'Drawing No', 'Job Card Link', 'Comments']);
+
+  pick.forEach(function (i) {
+    const a = d.A[i], b = d.B[i];
+    const status = normalizeDrawingStatus_(a[10], a[11]);
+    const dchk = String(b[11] || '').toLowerCase() === 'yes' ? 'Yes' : 'No';
+    const drawUrl = attUrl_(pcol[i][0]);
+    const imgUrls = parseItemImages_(imgCol[i][0]).map(function (x) { return x.url; }).join(' | ');
+    if (mode === 'designer') {
+      lines.push([a[0], a[1], a[2], b[3], a[4], a[5], a[6], imgUrls, fd(a[3]), b[8] || 'Medium', fd(b[9]), a[7], b[10] || 'Active', dchk, status, drawUrl]);
+    } else {
+      lines.push([a[0], a[1], a[2], b[3], a[4], a[5], a[6], imgUrls,
+        b[8] || 'Medium', fd(a[3]), fd(b[9]), b[10] || 'Active', dchk, a[7], a[9], status, a[12],
+        fd(a[14]), drawUrl, a[13], b[1] || 'Select', fd(b[0]), b[5], b[6], b[7]]);
+    }
+  });
+
+  const csv = dzCsv_(lines);
+  if (pick.length <= 5000) return { count: pick.length, csv: csv };
+  const name = (mode === 'designer' ? 'Designer_Items_' : 'Drafting_Items_') +
+    Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyyMMdd-HHmm') + '.csv';
+  const file = DriveApp.getFolderById(DRIVE_FOLDER_ID).createFile(name, csv, 'text/csv');
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  return { count: pick.length, url: file.getUrl() };
+}
+
+/* ---------- SEARCH / DATE RANGE / SORT / TREND helpers ---------- */
+function dzColValFn_() {
+  const fd = dzDateFmt_();
+  return function (key, a, b) {
+    let v = '';
+    switch (key) {
+      case 'sno': v = a[0]; break;
+      case 'projectCode': v = a[1]; break;
+      case 'clientName': v = a[2]; break;
+      case 'dispatchDate': v = fd(a[3]); break;
+      case 'area': v = a[4]; break;
+      case 'item': v = a[5]; break;
+      case 'qty': v = a[6]; break;
+      case 'finishes': v = a[7] || 'Not Selected'; break;
+      case 'assignTo': v = a[9]; break;
+      case 'drawingStatus': v = normalizeDrawingStatus_(a[10], a[11]); break;
+      case 'checkedBy': v = a[13]; break;
+      case 'startDate': v = fd(a[14]); break;
+      case 'endDate': v = fd(b[0]); break;
+      case 'sentToProduction': v = b[1] || 'Select'; break;
+      case 'designer': v = b[3]; break;
+      case 'drawingNo': v = b[5]; break;
+      case 'priority': v = b[8] || 'Medium'; break;
+      case 'itemDispatchDate': v = fd(b[9]); break;
+      case 'holdStatus': v = b[10] || 'Active'; break;
+    }
+    const s = String(v === null || v === undefined ? '' : v).trim();
+    return s || '(Blank)';
+  };
+}
+
+function dzColFilterFn_(cf) {
+  cf = cf || {};
+  const keys = Object.keys(cf).filter(function (k) { return cf[k] && cf[k].length; });
+  if (!keys.length) return function () { return true; };
+  const val = dzColValFn_();
+  const sets = {};
+  keys.forEach(function (k) {
+    sets[k] = Object.create(null);
+    cf[k].forEach(function (v) { sets[k][v] = true; });
+  });
+  return function (a, b) {
+    return keys.every(function (k) { return sets[k][val(k, a, b)] === true; });
+  };
+}
+
+/** Unique values of one column, respecting all other active filters. */
+function getDesignColumnValues(token, key, filters) {
+  const s = getSession_(token);
+  const f = Object.assign({}, filters || {});
+  f.colFilters = Object.assign({}, f.colFilters || {});
+  delete f.colFilters[key];
+
+  const d = designRead_();
+  const dims = dzDims_();
+  const dimKeys = Object.keys(dims);
+  const inScope = dzScopeFn_(s);
+  const extraOk = dzExtraFn_(f);
+  const val = dzColValFn_();
+  const seen = Object.create(null);
+
+  for (let i = 0; i < d.n; i++) {
+    const a = d.A[i], b = d.B[i];
+    if (dzBlank_(a) || !inScope(a, b) || !extraOk(a, b)) continue;
+    const ok = dimKeys.every(function (k) { return !f[k] || dims[k](a, b) === String(f[k]); });
+    if (!ok) continue;
+    const v = val(key, a, b);
+    if (seen[v] === undefined) seen[v] = dzSortVal_(key, a, b);
+  }
+
+  const all = Object.keys(seen).sort(function (x, y) {
+    return seen[x] < seen[y] ? -1 : (seen[x] > seen[y] ? 1 : 0);
+  });
+  return { values: all.slice(0, 1000), truncated: all.length > 1000 };
+}
+
+function dzExtraFn_(f) {
+  f = f || {};
+  const base = dzBaseExtraFn_(f);
+  const col = dzColFilterFn_(f.colFilters);
+  return function (a, b) { return base(a, b) && col(a, b); };
+}
+
+function dzBaseExtraFn_(f) {
+  f = f || {};
+  const q = String(f.search || '').trim().toLowerCase();
+  const field = f.dateField;
+  const from = f.dateFrom ? parseDateInput_(f.dateFrom, null) : null;
+  let to = f.dateTo ? parseDateInput_(f.dateTo, null) : null;
+  if (to) to = new Date(to.getFullYear(), to.getMonth(), to.getDate() + 1); // "To" date inclusive
+  if (!q && !from && !to) return function () { return true; };
+  const getD = function (a, b) {
+    if (field === 'itemDispatchDate') return b[9];
+    if (field === 'startDate') return a[14];
+    if (field === 'endDate') return b[0];
+    return a[3];
+  };
+  return function (a, b) {
+    if (q) {
+      const hay = (a[0] + ' ' + a[1] + ' ' + a[2] + ' ' + a[4] + ' ' + a[5] + ' ' + a[9] + ' ' + b[5]).toLowerCase();
+      if (hay.indexOf(q) === -1) return false;
+    }
+    if (from || to) {
+      const d = getD(a, b);
+      if (!(d instanceof Date)) return false;
+      if (from && d < from) return false;
+      if (to && d >= to) return false;
+    }
+    return true;
+  };
+}
+
+function dzSortVal_(key, a, b) {
+  const t = function (d) { return d instanceof Date ? d.getTime() : 0; };
+  const s = function (v) {
+    return String(v || '').toLowerCase().replace(/\d+/g, function (n) { return n.padStart(10, '0'); });
+  };
+  switch (key) {
+    case 'sno': return Number(a[0]) || 0;
+    case 'projectCode': return s(a[1]);
+    case 'clientName': return s(a[2]);
+    case 'dispatchDate': return t(a[3]);
+    case 'area': return s(a[4]);
+    case 'item': return s(a[5]);
+    case 'qty': return Number(a[6]) || 0;
+    case 'finishes': return s(a[7] || 'Not Selected');
+    case 'assignTo': return s(a[9]);
+    case 'drawingStatus': return s(normalizeDrawingStatus_(a[10], a[11]));
+    case 'checkedBy': return s(a[13]);
+    case 'startDate': return t(a[14]);
+    case 'endDate': return t(b[0]);
+    case 'sentToProduction': return s(b[1] || 'Select');
+    case 'designer': return s(b[3]);
+    case 'drawingNo': return s(b[5]);
+    case 'itemDispatchDate': return t(b[9]);
+    case 'holdStatus': return s(b[10] || 'Active');
+    case 'priority': return ({ High: 1, Medium: 2, Low: 3 })[b[8] || 'Medium'] || 2;
+  }
+  return 0;
+}
+
+function dzTrend_(m) {
+  let k = Object.keys(m).sort();
+  if (k.length > 18) k = k.slice(-18); // last 18 months
+  return {
+    labels: k,
+    total: k.map(function (x) { return m[x].total; }),
+    completed: k.map(function (x) { return m[x].completed; }),
+    sent: k.map(function (x) { return m[x].sent; })
+  };
+}
+
+/* ---------- BULK UPDATE (Drafting): Assign To / Priority / Hold ---------- */
+function bulkUpdateDesignRows(token, items, changes) {
+  const sess = getSession_(token);
+  if (!(sess.draftAdmin || sess.isAdmin)) throw new Error('Only Admin or Drafting Admin can do bulk actions.');
+  changes = changes || {};
+  items = items || [];
+  if (!items.length) throw new Error('No rows selected');
+  if (items.length > 500) throw new Error('Maximum 500 rows at a time');
+
+  const hasAssign = changes.assignTo !== undefined && changes.assignTo !== null && changes.assignTo !== '';
+  const hasChecked = changes.checkedBy !== undefined && changes.checkedBy !== null && changes.checkedBy !== '';
+  const hasSent = changes.sentToProduction === 'Sent to Production';
+  if (!hasAssign && !hasChecked && !hasSent) throw new Error('Choose at least one change');
+  if (hasSent && items.length > 50) throw new Error('Sent to Production: maximum 50 rows at a time (Job Cards are generated).');
+
+  let assignTo = '';
+  if (hasAssign) {
+    assignTo = changes.assignTo === '__none__' ? '' : String(changes.assignTo).trim();
+    if (assignTo && (getControlOptions().designTeam || []).indexOf(assignTo) === -1) throw new Error('Invalid Assign To user');
+  }
+
+  let checkedBy = '';
+  if (hasChecked) {
+    if (!sess.draftAdmin && !isSuperAdmin_(token)) throw new Error('Only the Drafting Admin can change Checked By.');
+    checkedBy = changes.checkedBy === '__none__' ? '' : String(changes.checkedBy).trim();
+    if (checkedBy && (getControlOptions().checkBy || []).indexOf(checkedBy) === -1) throw new Error('Invalid Checked By user');
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = getDesignWTSheet_();
+    const idxs = items.map(function (x) { return Number(x.rowIndex); });
+    const lo = Math.min.apply(null, idxs), hi = Math.max.apply(null, idxs);
+    if (!(lo >= 2) || hi > sh.getLastRow()) throw new Error('Rows changed. Please click Refresh and try again.');
+    const n = hi - lo + 1;
+
+    const snoCol = sh.getRange(lo, 1, n, 1).getValues();
+    items.forEach(function (it) {
+      if (String(snoCol[Number(it.rowIndex) - lo][0]) !== String(it.sno)) {
+        throw new Error('Rows changed (someone added/deleted items). Please click Refresh and try again.');
+      }
+    });
+
+    // A: cols 9..15 = Start Dwg, Assign To, Drawing, Drawing Status, Feedback, Checked By, Start Date
+    const rA = sh.getRange(lo, 9, n, 7);
+    const A = rA.getValues();
+    // Attachment (col 16) - sirf padhna hai
+    const att = sh.getRange(lo, 16, n, 1).getValues();
+    // B: cols 18..29 = End Date, Sent, Remark, Designer, Feedback Date, Drawing No, Job Card, Comments, Priority, Item Dispatch, Hold, Designer Check
+    const rB = sh.getRange(lo, 18, n, 12);
+    const B = rB.getValues();
+
+    const now = new Date();
+    let changedB = false, skipped = 0, sentCount = 0;
+
+    // 1) Assign To + auto Drawing Status + Checked By
+    items.forEach(function (it) {
+      const r = Number(it.rowIndex) - lo;
+      const locked = B[r][1] === 'Sent to Production';
+
+      if (hasAssign) {
+        const old = A[r][1];
+        A[r][1] = assignTo;
+        A[r][0] = computeStartDwg_(assignTo);
+        if (assignTo && !old) A[r][6] = now;
+        else if (!assignTo) A[r][6] = '';
+
+        if (!locked) {
+          let st;
+          if (String(att[r][0] || '').trim() !== '') st = 'Completed';      // drawing uploaded
+          else st = assignTo ? 'In Progress' : 'Not Started';              // assigned / not assigned
+          A[r][2] = st;
+          A[r][3] = st;
+        }
+      }
+
+      if (hasChecked) {
+        if (locked) { skipped++; return; }
+        A[r][5] = checkedBy;
+        if (!checkedBy) { B[r][11] = ''; changedB = true; }   // check hataya to Designer Check bhi reset
+      }
+    });
+
+    // 2) Sent to Production
+    if (hasSent) {
+      items.forEach(function (it) {
+        const r = Number(it.rowIndex) - lo;
+        if (B[r][1] === 'Sent to Production') return;
+        const status = normalizeDrawingStatus_(A[r][2], A[r][3]);
+        const designerOk = String(B[r][11] || '').toLowerCase() === 'yes';
+        const draftingOk = String(A[r][5] || '').trim() !== '';
+        if (status !== 'Completed' || B[r][10] === 'On Hold' || !designerOk || !draftingOk) { skipped++; return; }
+        try {
+          const info = sh.getRange(Number(it.rowIndex), 1, 1, 8).getValues()[0]; // sno, project, client, handover, area, item, qty, finishes
+          let drawingNo = B[r][5];
+          if (!drawingNo) drawingNo = generateDrawingNo_(info[0]);
+          const link = generateJobCardPdf_({
+            projectCode: info[1], clientName: info[2], item: info[5],
+            drawingNo: drawingNo, finishes: info[7], qty: info[6]
+          });
+          B[r][1] = 'Sent to Production';
+          B[r][0] = B[r][0] || now;
+          B[r][5] = drawingNo;
+          B[r][6] = link;
+          sentCount++; changedB = true;
+        } catch (e) { skipped++; }
+      });
+    }
+
+    rA.setValues(A);
+    if (changedB) rB.setValues(B);
+
+    bumpDesignVer_();
+    return { success: true, count: items.length, skipped: skipped, sent: sentCount };
+  } finally { lock.releaseLock(); }
+}
+
+function bulkUpdateDesignRows_OLD(token, items, changes) {
+  const sess = getSession_(token);
+  if (!(sess.draftAdmin || sess.isAdmin)) throw new Error('Only Admin or Drafting Admin can do bulk actions.');
+  changes = changes || {};
+  items = items || [];
+  if (!items.length) throw new Error('No rows selected');
+  if (items.length > 500) throw new Error('Maximum 500 rows at a time');
+
+  const hasAssign = changes.assignTo !== undefined && changes.assignTo !== null && changes.assignTo !== '';
+  const hasPrio = !!changes.priority;
+  const hasHold = !!changes.holdStatus;
+  if (!hasAssign && !hasPrio && !hasHold) throw new Error('Choose at least one change');
+
+  let assignTo = '';
+  if (hasAssign) {
+    assignTo = changes.assignTo === '__none__' ? '' : String(changes.assignTo).trim();
+    if (assignTo && (getControlOptions().designTeam || []).indexOf(assignTo) === -1) throw new Error('Invalid Assign To user');
+  }
+  if (hasPrio && ['High', 'Medium', 'Low'].indexOf(changes.priority) === -1) throw new Error('Invalid priority');
+  if (hasHold && ['Active', 'On Hold'].indexOf(changes.holdStatus) === -1) throw new Error('Invalid hold value');
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = getDesignWTSheet_();
+    const idxs = items.map(function (x) { return Number(x.rowIndex); });
+    const lo = Math.min.apply(null, idxs), hi = Math.max.apply(null, idxs);
+    if (!(lo >= 2) || hi > sh.getLastRow()) throw new Error('Rows changed. Please click Refresh and try again.');
+    const n = hi - lo + 1;
+
+    // sno verify (rows shift na hui ho)
+    const snoCol = sh.getRange(lo, 1, n, 1).getValues();
+    items.forEach(function (it) {
+      if (String(snoCol[Number(it.rowIndex) - lo][0]) !== String(it.sno)) {
+        throw new Error('Rows changed (someone added/deleted items). Please click Refresh and try again.');
+      }
+    });
+
+    if (hasAssign) {
+      // cols 9..15 = Start Dwg, Assign To, Drawing, Drawing Status, Feedback, Checked By, Start Date
+      const rng = sh.getRange(lo, 9, n, 7);
+      const v = rng.getValues();
+      items.forEach(function (it) {
+        const r = Number(it.rowIndex) - lo;
+        const old = v[r][1];
+        v[r][1] = assignTo;
+        v[r][0] = computeStartDwg_(assignTo);
+        if (assignTo && !old) v[r][6] = new Date();
+        else if (!assignTo) v[r][6] = '';
+      });
+      rng.setValues(v);
+    }
+
+    if (hasPrio || hasHold) {
+      // cols 26..28 = Priority, Item Dispatch Date, Hold Status
+      const rng2 = sh.getRange(lo, 26, n, 3);
+      const v2 = rng2.getValues();
+      items.forEach(function (it) {
+        const r = Number(it.rowIndex) - lo;
+        if (hasPrio) v2[r][0] = changes.priority;
+        if (hasHold) v2[r][2] = changes.holdStatus;
+      });
+      rng2.setValues(v2);
+    }
+
+    bumpDesignVer_();
+    return { success: true, count: items.length };
+  } finally { lock.releaseLock(); }
+}
+
+/* ---------- BULK UPDATE (Designer): Priority / Finishes / Hold / Designer Check ---------- */
+function bulkUpdateDesignerRows(token, items, changes) {
+  const sess = getSession_(token);
+  changes = changes || {};
+  items = items || [];
+  if (!items.length) throw new Error('No rows selected');
+  if (items.length > 500) throw new Error('Maximum 500 rows at a time');
+
+  const hasPrio = !!changes.priority;
+  const hasFin = !!changes.finishes;
+  const hasHold = !!changes.holdStatus;
+  const hasChk = !!changes.designerCheck;
+  if (!hasPrio && !hasFin && !hasHold && !hasChk) throw new Error('Choose at least one change');
+  if (hasPrio && ['High', 'Medium', 'Low'].indexOf(changes.priority) === -1) throw new Error('Invalid priority');
+  if (hasFin && ['Not Selected', 'Selected'].indexOf(changes.finishes) === -1) throw new Error('Invalid finishes value');
+  if (hasHold && ['Active', 'On Hold'].indexOf(changes.holdStatus) === -1) throw new Error('Invalid hold value');
+  if (hasChk && ['Yes', 'No'].indexOf(changes.designerCheck) === -1) throw new Error('Invalid designer check value');
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = getDesignWTSheet_();
+    const idxs = items.map(function (x) { return Number(x.rowIndex); });
+    const lo = Math.min.apply(null, idxs), hi = Math.max.apply(null, idxs);
+    if (!(lo >= 2) || hi > sh.getLastRow()) throw new Error('Rows changed. Please click Refresh and try again.');
+    const n = hi - lo + 1;
+
+    const snoCol = sh.getRange(lo, 1, n, 1).getValues();
+    items.forEach(function (it) {
+      if (String(snoCol[Number(it.rowIndex) - lo][0]) !== String(it.sno)) {
+        throw new Error('Rows changed (someone added/deleted items). Please click Refresh and try again.');
+      }
+    });
+
+    // Designer sirf apne items hi change kar sake (Admin / Drafting Admin sab)
+    if (!(sess.isAdmin || sess.draftAdmin)) {
+      const me = String(sess.name || '').trim().toLowerCase();
+      const des = sh.getRange(lo, 21, n, 1).getValues();
+      items.forEach(function (it) {
+        if (String(des[Number(it.rowIndex) - lo][0] || '').trim().toLowerCase() !== me) {
+          throw new Error('You can only change your own items.');
+        }
+      });
+    }
+
+    let skipped = 0;
+
+    if (hasFin) {
+      const r1 = sh.getRange(lo, 8, n, 1);
+      const v1 = r1.getValues();
+      items.forEach(function (it) { v1[Number(it.rowIndex) - lo][0] = changes.finishes; });
+      r1.setValues(v1);
+    }
+
+    if (hasPrio || hasHold || hasChk) {
+      const cb = hasChk ? sh.getRange(lo, 14, n, 1).getValues() : null;   // Checked By
+      // cols 26..29 = Priority, Item Dispatch Date, Hold Status, Designer Check
+      const r2 = sh.getRange(lo, 26, n, 4);
+      const v2 = r2.getValues();
+      items.forEach(function (it) {
+        const r = Number(it.rowIndex) - lo;
+        if (hasPrio) v2[r][0] = changes.priority;
+        if (hasHold) v2[r][2] = changes.holdStatus;
+        if (hasChk) {
+          if (changes.designerCheck === 'Yes') {
+            if (String(cb[r][0] || '').trim() === '') skipped++;   // Drafting ne check nahi kiya => lock
+            else v2[r][3] = 'Yes';
+          } else {
+            v2[r][3] = '';
+          }
+        }
+      });
+      r2.setValues(v2);
+    }
+
+    bumpDesignVer_();
+    return { success: true, count: items.length, skipped: skipped };
+  } finally { lock.releaseLock(); }
+}
+
+/* ---------- ADD ITEMS (sheet full hone par rows apne aap badhti hain) ---------- */
+function addDesignRowsBulkCore_(projectCode, dispatchDate, items) {
+  if (!projectCode) throw new Error('Please select a project');
+  if (!items || !items.length) throw new Error('No items to add');
+  const sh = getDesignWTSheet_();
+  const info = getProjectInfo_(projectCode);
+  const clientName = info.clientName || '';
+  const designer = info.designer || '';
+  const cols = DESIGN_WT_HEADERS.length;
+  const props = PropertiesService.getScriptProperties();
+  let newSno = Number(props.getProperty('DESIGN_SNO') || 0);
+  if (!newSno) {
+    const lastRow = sh.getLastRow();
+    newSno = lastRow >= 2 ? (Number(sh.getRange(lastRow, 1).getValue()) || (lastRow - 1)) : 0;
+  }
+  newSno = newSno + 1;
+  const sharedDispatch = parseDateInput_(dispatchDate, '');
+  const rowsToAdd = [];
+  items.forEach(function (payload) {
+    const area = (payload.area || '').toString().trim();
+    const item = (payload.item || '').toString().trim();
+    const qty = payload.qty !== undefined && payload.qty !== '' ? Number(payload.qty) : '';
+    const priority = ['High', 'Medium', 'Low'].indexOf(payload.priority) !== -1 ? payload.priority : 'Medium';
+    const itemDispatch = parseDateInput_(payload.itemDispatchDate, '');
+    if (!item) return;
+    const row = new Array(cols).fill('');
+    row[0] = newSno;
+    row[1] = projectCode;
+    row[2] = clientName;
+    row[3] = sharedDispatch;
+    row[4] = area;
+    row[5] = item;
+    row[6] = qty;
+    row[7] = 'Not Selected';
+    row[8] = computeStartDwg_('');
+    row[10] = 'Not Started';
+    row[11] = 'Not Started';
+    row[18] = 'Select';
+    row[20] = designer;
+    row[25] = priority;
+    row[26] = itemDispatch;
+    row[27] = 'Active';
+    rowsToAdd.push(row);
+    newSno++;
+  });
+  if (!rowsToAdd.length) throw new Error('Item is required in every row');
+  const startRow = sh.getLastRow() + 1;
+  const needLast = startRow + rowsToAdd.length - 1;
+  if (sh.getMaxRows() < needLast) sh.insertRowsAfter(sh.getMaxRows(), needLast - sh.getMaxRows());
+  sh.getRange(startRow, 1, rowsToAdd.length, cols).setValues(rowsToAdd);
+  props.setProperty('DESIGN_SNO', String(newSno - 1));
+  return { success: true, count: rowsToAdd.length };
+}
+
+/* ---------- LOAD TEST: sirf sheet ki COPY me chalana ---------- */
+function seedTestDesignRows(count) {
+  count = Number(count) || 50000;
+  const sh = getDesignWTSheet_();
+  const cols = DESIGN_WT_HEADERS.length;
+  const lr = sh.getLastRow();
+  let sno = lr >= 2 ? (Number(sh.getRange(lr, 1).getValue()) || lr - 1) : 0;
+  const statuses = ['Not Started', 'In Progress', 'Completed'];
+  const prios = ['High', 'Medium', 'Low'];
+  for (let off = 0; off < count; off += 5000) {
+    const n = Math.min(5000, count - off);
+    const rows = [];
+    for (let k = 0; k < n; k++) {
+      sno++;
+      const i = off + k;
+      const r = new Array(cols).fill('');
+      r[0] = sno;
+      r[1] = 'TST' + String(Math.floor(i / 30) + 1).padStart(4, '0');
+      r[2] = 'Test Client ' + (Math.floor(i / 30) + 1);
+      r[3] = new Date(); r[4] = 'Area ' + (i % 7); r[5] = 'Test Item ' + sno; r[6] = 1 + (i % 9);
+      r[7] = 'Not Selected'; r[8] = 'Not Started';
+      r[10] = statuses[i % 3]; r[11] = statuses[i % 3];
+      r[18] = 'Select'; r[25] = prios[i % 3]; r[27] = 'Active';
+      rows.push(r);
+    }
+    const start = sh.getLastRow() + 1;
+    const need = start + n - 1;
+    if (sh.getMaxRows() < need) sh.insertRowsAfter(sh.getMaxRows(), need - sh.getMaxRows());
+    sh.getRange(start, 1, n, cols).setValues(rows);
+    SpreadsheetApp.flush();
+  }
+  Logger.log(count + ' test rows added');
+}
+/* ============ CACHE HELPERS ============ */
+function masterVer_() {
+  const c = CacheService.getScriptCache();
+  let v = c.get('mst_v');
+  if (!v) { v = String(Date.now()); c.put('mst_v', v, 21600); }
+  return v;
+}
+
+function invalidateMasterCache_() {
+  CacheService.getScriptCache().put('mst_v', String(Date.now()) + Math.random().toString(36).slice(2), 21600);
+}
+
+function dzVer_() {
+  const c = CacheService.getScriptCache();
+  let v = c.get('dz_v');
+  if (!v) { v = String(Date.now()); c.put('dz_v', v, 21600); }
+  return v;
+}
+
+function bumpDesignVer_() {
+  CacheService.getScriptCache().put('dz_v', String(Date.now()) + Math.random().toString(36).slice(2), 21600);
+}
+
+// Frontend yahi poll karta hai: sirf version milta hai, data nahi
+function getDesignVersion(token) {
+  getSession_(token);
+  return dzVer_();
+}
+
+// Bade data ko 30,000-char chunks me cache karta hai (100KB per key limit ki wajah se)
+function cachePutBig_(prefix, str, ttl) {
+  const SIZE = 30000;
+  const n = Math.ceil(str.length / SIZE);
+  const obj = {};
+  for (let i = 0; i < n; i++) obj[prefix + i] = str.substr(i * SIZE, SIZE);
+  obj[prefix + 'n'] = String(n);
+  CacheService.getScriptCache().putAll(obj, ttl);
+}
+
+function cacheGetBig_(prefix) {
+  const cache = CacheService.getScriptCache();
+  const nStr = cache.get(prefix + 'n');
+  if (!nStr) return null;
+  const n = Number(nStr);
+  const keys = [];
+  for (let i = 0; i < n; i++) keys.push(prefix + i);
+  const got = cache.getAll(keys);
+  let out = '';
+  for (let i = 0; i < n; i++) {
+    const p = got[prefix + i];
+    if (p === undefined || p === null) return null;
+    out += p;
+  }
+  return out;
+}
+
+/* ============ BACKUP + MAINTENANCE ============ */
+function dailyBackup() {
+  const KEEP_DAYS = 14;
+  const it = DriveApp.getFoldersByName('IMS Backups');
+  const folder = it.hasNext() ? it.next() : DriveApp.createFolder('IMS Backups');
+  const name = 'IMS_Backup_' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  DriveApp.getFileById(SPREADSHEET_ID).makeCopy(name, folder);
+  const cutoff = Date.now() - KEEP_DAYS * 86400000;
+  const files = folder.getFiles();
+  while (files.hasNext()) {
+    const f = files.next();
+    if (f.getName().indexOf('IMS_Backup_') === 0 && f.getDateCreated().getTime() < cutoff) f.setTrashed(true);
+  }
+}
+
+// EK BAAR editor se run karo (permission maangega, Allow kar dena)
+function setupMaintenanceTriggers() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    const h = t.getHandlerFunction();
+    if (h === 'dailyBackup' || h === 'archiveOldDesignItems') ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('dailyBackup').timeBased().everyDays(1).atHour(2).create();
+  ScriptApp.newTrigger('archiveOldDesignItems').timeBased().onMonthDay(1).atHour(3).create();
+  return 'Triggers ready: daily backup 2 AM, monthly archive on the 1st at 3 AM';
+}
+/* ============ LIMITED SALES ACCESS ============ */
+function isSalesLimited_(s) {
+  return !s.isAdmin && s.roles.indexOf('submitter') === -1;
+}
+
+function limitedSalesRows_(rows, s) {
+  const me = String(s.name).trim().toLowerCase();
+  const isDes = s.roles.indexOf('designer') !== -1;
+  const isAsg = s.roles.indexOf('assign') !== -1;
+  const myCodes = {};
+  if (isAsg && !s.draftAdmin) {
+    const sh = getDesignWTSheet_();
+    const n = sh.getLastRow() - 1;
+    if (n >= 1) {
+      sh.getRange(2, 2, n, 9).getValues().forEach(function (r) {
+        if (String(r[8] || '').trim().toLowerCase() === me) myCodes[String(r[0]).trim()] = true;
+      });
+    }
+  }
+  return rows.filter(function (r) {
+    const code = String(r.projectCode || '').trim();
+    return (isDes && String(r.boqSharedDesign || '').trim().toLowerCase() === me) ||
+           (isAsg && code && (s.draftAdmin || myCodes[code]));
+  }).map(function (r) {
+    return {
+      rowIndex: r.rowIndex, sNo: r.sNo, clientName: r.clientName, projectCode: r.projectCode,
+      boqSharedDesign: r.boqSharedDesign, boqAttachment: r.boqAttachment,
+      piAttachment: r.piAttachment, entryDate: r.entryDate
+    };
+  });
+}
+
+/* ============ ITEM IMAGES ============ */
+const ITEM_IMG_COL = 30;
+const ITEM_IMG_MAX = 5;
+
+function parseItemImages_(v) {
+  try {
+    const a = JSON.parse(v || '[]');
+    return Array.isArray(a) ? a : [];
+  } catch (e) { return []; }
+}
+
+function dzReadImages_(sh, idxs) {
+  if (!idxs.length) return [];
+  const lo = Math.min.apply(null, idxs), hi = Math.max.apply(null, idxs);
+  const vals = sh.getRange(lo + 2, ITEM_IMG_COL, hi - lo + 1, 1).getValues();
+  return idxs.map(function (i) { return parseItemImages_(vals[i - lo][0]); });
+}
+
+function checkItemImageAccess_(sh, rowIndex, sno, token) {
+  const s = getSession_(token);
+  if (!s.isAdmin && s.roles.indexOf('designer') === -1) {
+    throw new Error('Only the Designer team can change item images.');
+  }
+  if (!(rowIndex >= 2) || rowIndex > sh.getLastRow() ||
+      String(sh.getRange(rowIndex, 1).getValue()) !== String(sno)) {
+    throw new Error('This row was changed by someone else. Please click Refresh and try again.');
+  }
+  const owner = String(sh.getRange(rowIndex, 21).getValue() || '').trim().toLowerCase();
+  if (!s.isAdmin && owner !== String(s.name).trim().toLowerCase()) {
+    throw new Error('You can only change your own items.');
+  }
+}
+
+function uploadItemImage(rowIndex, sno, base64Data, fileName, mimeType, token) {
+  const sh = getDesignWTSheet_();
+  checkItemImageAccess_(sh, rowIndex, sno, token);
+  if (String(mimeType).indexOf('image/') !== 0) throw new Error('Only image files are allowed.');
+  const blob = Utilities.newBlob(Utilities.base64Decode(base64Data), mimeType, 'ITEM_' + sno + '_' + fileName);
+  const file = DriveApp.getFolderById(DRIVE_FOLDER_ID).createFile(blob);
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+
+  const lock = LockService.getScriptLock();
+  let saved = false;
+  try {
+    lock.waitLock(20000);
+    checkItemImageAccess_(sh, rowIndex, sno, token);
+    const cell = sh.getRange(rowIndex, ITEM_IMG_COL);
+    const list = parseItemImages_(cell.getValue());
+    if (list.length >= ITEM_IMG_MAX) throw new Error('Maximum ' + ITEM_IMG_MAX + ' images per item.');
+    list.push({ id: file.getId(), name: fileName, url: file.getUrl() });
+    cell.setValue(JSON.stringify(list));
+    saved = true;
+    bumpDesignVer_();
+    return { success: true };
+  } finally {
+    if (!saved) file.setTrashed(true);
+    lock.releaseLock();
+  }
+}
+
+function deleteItemImage(rowIndex, sno, fileId, token) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = getDesignWTSheet_();
+    checkItemImageAccess_(sh, rowIndex, sno, token);
+    const cell = sh.getRange(rowIndex, ITEM_IMG_COL);
+    const list = parseItemImages_(cell.getValue());
+    const keep = list.filter(function (x) { return x.id !== fileId; });
+    if (keep.length === list.length) throw new Error('Image not found. Please click Refresh.');
+    cell.setValue(keep.length ? JSON.stringify(keep) : '');
+    try { DriveApp.getFileById(fileId).setTrashed(true); } catch (e) {}
+    bumpDesignVer_();
+    return { success: true };
+  } finally { lock.releaseLock(); }
+}
